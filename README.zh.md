@@ -1,4 +1,4 @@
-# duckdb-odata（中文版）
+# duckdb-odata
 
 > [English](README.md) | 中文
 
@@ -12,7 +12,7 @@ OData EntitySet 对外提供，支持 `$select`、`$filter`、`$orderby`、`$top
 DuckDB ── odata extension ──► HTTP / OData v4 ──► BI / ERP / Power BI / Excel / REST 客户端
 ```
 
-## 快速开始（v0.1）
+## 快速开始
 
 ```sql
 INSTALL odata;

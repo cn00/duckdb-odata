@@ -13,7 +13,7 @@ Architecture: [docs/architecture.md](docs/architecture.md)
 DuckDB ── odata extension ──► HTTP / OData v4 ──► BI / ERP / Power BI / Excel / REST clients
 ```
 
-## Quick start (v0.1)
+## Quick start
 
 ```sql
 INSTALL odata;
