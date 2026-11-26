@@ -59,12 +59,14 @@ trap cleanup EXIT HUP INT TERM
 {
     printf "LOAD '/opt/duckdb-odata/odata.duckdb_extension';\n"
     printf "LOAD '/opt/duckdb/extensions/httpfs.duckdb_extension';\n"
+    printf ".print [init] initialization started\n"
     cat "${init_sql_file}"
-    printf "\n.output /dev/null\n"
+    printf "\n.print [init] initialization completed\n"
+    printf ".output /dev/null\n"
     printf "CALL odata_serve('http://0.0.0.0:%s', token := '%s');\n" "${port}" "${escaped_token}"
     printf ".output stdout\n"
     tail -f /dev/null
-} | stdbuf -oL -eL duckdb -unsigned "${database}" > "${log_pipe}" 2>&1
+} | stdbuf -oL -eL duckdb -batch -bail -unsigned "${database}" > "${log_pipe}" 2>&1
 duckdb_status=$?
 wait "${logger_pid}" || true
 exit "${duckdb_status}"
