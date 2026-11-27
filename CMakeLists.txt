@@ -22,14 +22,15 @@ set(EXTENSION_SOURCES
     src/compiler/sql_compiler.cpp
     src/metadata/edm_model.cpp
     src/metadata/metadata_generator.cpp
-    src/execution/query_executor.cpp
     src/execution/result_serializer.cpp
     src/server/http_request.cpp
     src/server/http_response.cpp
     src/server/http_server.cpp
     src/server/odata_server.cpp
     src/auth/auth.cpp
-    src/execution/write_executor.cpp)
+    src/execution/write_executor.cpp
+    src/transport/local/local_executor.cpp
+    src/transport/quack/quack_executor.cpp)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})

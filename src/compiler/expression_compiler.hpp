@@ -12,9 +12,12 @@
 #include "metadata/edm_model.hpp"
 #include "parser/ast.hpp"
 
+#include "duckdb/common/types/value.hpp"
+
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace duckdb_odata {
 
@@ -26,6 +29,12 @@ public:
 	// Throws ODataParseException for semantically invalid expressions.
 	std::string Compile(const Expr &expr);
 
+	// When set, literal values are emitted as `?` placeholders and appended
+	// here, so no user-supplied value ever becomes SQL text.
+	void SetParameters(std::vector<duckdb::Value> &params) {
+		parameters = &params;
+	}
+
 private:
 	std::string CompileBinary(const BinaryExpr &expr);
 	std::string CompileUnary(const UnaryExpr &expr);
@@ -35,6 +44,7 @@ private:
 
 	const EdmEntity &entity;
 	std::unordered_map<std::string, const EdmProperty *> property_index;
+	std::vector<duckdb::Value> *parameters = nullptr;
 };
 
 } // namespace duckdb_odata

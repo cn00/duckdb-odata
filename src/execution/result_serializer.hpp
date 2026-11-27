@@ -2,17 +2,20 @@
 // odata / execution / result serializer
 //
 // Serializes a DuckDB QueryResult as an OData JSON payload (design doc
-// sections 32-33). v0.1 buffers the encoded document in memory before sending
-// (bounded by odata_max_response_bytes); the encoder itself is row-incremental
-// so a streaming transport can be dropped in later without rework.
+// sections 32-33). The encoder is row- and chunk-incremental so the same code
+// serves buffered responses and the v0.2 DataChunk -> JSON -> HTTP stream.
 //===----------------------------------------------------------------------===//
 #pragma once
 
+#include "duckdb/common/typedefs.hpp"
+
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace duckdb {
 
+class DataChunk;
 class QueryResult;
 class Value;
 
@@ -21,14 +24,26 @@ class Value;
 namespace duckdb_odata {
 
 // Serialize a DuckDB value to a JSON fragment (e.g. "123", "\"abc\"").
+// Dates/timestamps are normalized to ISO8601 with a `T` separator and zone.
 std::string ValueToJson(const duckdb::Value &value);
 
 // Serialize every row of the result as JSON objects separated by commas
 // (no leading/trailing brackets). `rows_out` receives the number of rows.
-std::string SerializeRows(duckdb::QueryResult &result, uint64_t &rows_out);
+// Columns named in `skip_columns` (e.g. the synthetic $count column) are
+// omitted from every object.
+std::string SerializeRows(duckdb::QueryResult &result, uint64_t &rows_out,
+                          const std::vector<std::string> &skip_columns = {});
+
+// Serialize one DataChunk's rows; used by the streaming transport.
+std::string SerializeChunkRows(duckdb::DataChunk &chunk, duckdb::QueryResult &result, uint64_t &rows_out,
+                               const std::vector<std::string> &skip_columns = {});
+
+// Resolve a result column by name; returns result.ColumnCount() if absent.
+duckdb::idx_t FindColumnIndex(duckdb::QueryResult &result, const std::string &name);
 
 // Serialize only the first row as `"col":value, ...` (no braces). Returns
 // false when the result contains no rows. Used for single-entity responses.
-bool SerializeFirstRowMembers(duckdb::QueryResult &result, std::string &out);
+bool SerializeFirstRowMembers(duckdb::QueryResult &result, std::string &out,
+                              const std::vector<std::string> &skip_columns = {});
 
 } // namespace duckdb_odata

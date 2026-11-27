@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <chrono>
 #include <exception>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -44,13 +45,16 @@ int Receive(SocketHandle fd, char *buffer, size_t length, int flags = 0) {
 	return static_cast<int>(recv(fd, buffer, static_cast<int>(std::min(length, size_t(INT_MAX))), flags));
 }
 
-// Read until CRLFCRLF or EOF; returns false on error/timeout.
-bool ReadRequestHead(SocketHandle fd, std::string &head, std::string &body) {
+// Read until CRLFCRLF or EOF. `closed` distinguishes a normal keep-alive idle
+// timeout/EOF from a malformed header (which must produce a 400 response).
+bool ReadRequestHead(SocketHandle fd, std::string &head, std::string &body, bool &closed) {
 	std::string buffer;
 	char chunk[4096];
+	closed = false;
 	while (true) {
 		auto n = Receive(fd, chunk, sizeof(chunk));
 		if (n <= 0) {
+			closed = buffer.empty();
 			return false;
 		}
 		buffer.append(chunk, static_cast<size_t>(n));
@@ -67,6 +71,40 @@ bool ReadRequestHead(SocketHandle fd, std::string &head, std::string &body) {
 			return false; // header too large
 		}
 	}
+}
+
+bool WriteAll(SocketHandle fd, const std::string &data) {
+	const char *ptr = data.data();
+	size_t remaining = data.size();
+	while (remaining > 0) {
+#ifdef MSG_NOSIGNAL
+		constexpr int flags = MSG_NOSIGNAL;
+#else
+		constexpr int flags = 0;
+#endif
+		auto n = send(fd, ptr, static_cast<int>(std::min(remaining, size_t(INT_MAX))), flags);
+		if (n <= 0) {
+			return false;
+		}
+		ptr += n;
+		remaining -= static_cast<size_t>(n);
+	}
+	return true;
+}
+
+std::string ChunkFrame(const std::string &data) {
+	static const char *hex = "0123456789ABCDEF";
+	std::string frame;
+	size_t size = data.size();
+	do {
+		frame += hex[size & 0xF];
+		size >>= 4;
+	} while (size > 0);
+	std::reverse(frame.begin(), frame.end());
+	frame += "\r\n";
+	frame += data;
+	frame += "\r\n";
+	return frame;
 }
 
 } // namespace
@@ -170,7 +208,6 @@ void SocketHttpServer::AcceptLoop() {
 }
 
 void SocketHttpServer::HandleConnection(SocketHandle client_fd) {
-	HttpResponse response;
 #ifdef _WIN32
 	DWORD timeout = 10000;
 #else
@@ -183,124 +220,143 @@ void SocketHttpServer::HandleConnection(SocketHandle client_fd) {
 	setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
 #endif
 	try {
-		std::string head;
-		std::string body;
-		bool ok = ReadRequestHead(client_fd, head, body);
-		if (!ok) {
-			response.status = 400;
-			response.body = "{\"error\":{\"code\":\"InvalidRequest\",\"message\":\"invalid request header\"}}";
-		} else {
-			HttpRequest request;
-			if (!ParseHttpRequest(head, request)) {
+		while (!stop_requested.load()) {
+			HttpResponse response;
+			std::string version = "HTTP/1.1";
+			std::string head;
+			std::string body;
+			bool closed = false;
+			bool keep_alive = false;
+			if (!ReadRequestHead(client_fd, head, body, closed)) {
+				if (closed) {
+					break; // idle keep-alive timeout or orderly client shutdown
+				}
 				response.status = 400;
 				response.body = "{\"error\":{\"code\":\"InvalidRequest\",\"message\":\"invalid request header\"}}";
 			} else {
-				// Bounded Content-Length framing. Chunked request bodies are not supported.
-				size_t length = 0;
-				bool valid = !request.HasHeader("Transfer-Encoding");
-				auto raw_length = request.GetHeader("Content-Length");
-				if (request.HasHeader("Content-Length") && raw_length.empty()) {
-					valid = false;
-				}
-				for (char c : raw_length) {
-					if (c < '0' || c > '9' || length > 1048576) {
-						valid = false;
-						break;
-					}
-					length = length * 10 + (c - '0');
-				}
-				if (length > 1048576) {
-					response.status = 413;
-					response.body =
-					    "{\"error\":{\"code\":\"PayloadTooLarge\",\"message\":\"request body exceeds 1 MiB\"}}";
+				HttpRequest request;
+				if (!ParseHttpRequest(head, request)) {
+					response.status = 400;
+					response.body = "{\"error\":{\"code\":\"InvalidRequest\",\"message\":\"invalid request header\"}}";
 				} else {
-					while (valid && body.size() < length) {
-						char buffer[4096];
-						auto n = Receive(client_fd, buffer, std::min(sizeof(buffer), length - body.size()));
-						if (n <= 0) {
+					// Bounded Content-Length framing. Chunked request bodies are not supported.
+					size_t length = 0;
+					bool valid = !request.HasHeader("Transfer-Encoding");
+					auto raw_length = request.GetHeader("Content-Length");
+					if (request.HasHeader("Content-Length") && raw_length.empty()) {
+						valid = false;
+					}
+					for (char c : raw_length) {
+						if (c < '0' || c > '9' || length > 1048576) {
 							valid = false;
 							break;
 						}
-						body.append(buffer, static_cast<size_t>(n));
+						length = length * 10 + (c - '0');
 					}
-					if (!valid) {
-						response.status = 400;
-						response.body = "{\"error\":{\"code\":\"InvalidRequest\",\"message\":\"invalid or unsupported "
-						                "body framing\"}}";
+					if (length > 1048576) {
+						response.status = 413;
+						response.body =
+						    "{\"error\":{\"code\":\"PayloadTooLarge\",\"message\":\"request body exceeds 1 MiB\"}}";
 					} else {
-						request.body = body.substr(0, length);
-						response = handler(request);
+						while (valid && body.size() < length) {
+							char buffer[4096];
+							auto n = Receive(client_fd, buffer, std::min(sizeof(buffer), length - body.size()));
+							if (n <= 0) {
+								valid = false;
+								break;
+							}
+							body.append(buffer, static_cast<size_t>(n));
+						}
+						if (!valid) {
+							response.status = 400;
+							response.body = "{\"error\":{\"code\":\"InvalidRequest\",\"message\":\"invalid or "
+							                "unsupported body framing\"}}";
+						} else {
+							request.body = body.substr(0, length);
+							version = request.http_version;
+							response = handler(request);
+							keep_alive = version == "HTTP/1.1" && ToLower(request.GetHeader("Connection")) != "close" &&
+							             response.status != 413;
+						}
 					}
 				}
 			}
+			if (!response.headers.count("Content-Type")) {
+				response.headers["Content-Type"] = response.status >= 400 ? "application/json" : "text/plain";
+			}
+			response.keep_alive = keep_alive;
+			if (!WriteAll(client_fd, response.ToWire(version))) {
+				break;
+			}
+			if (response.stream) {
+				HttpChunkWriter writer = [&](const std::string &chunk) {
+					if (!chunk.empty() && !WriteAll(client_fd, ChunkFrame(chunk))) {
+						throw std::runtime_error("client disconnected during stream");
+					}
+				};
+				try {
+					response.stream(writer);
+					WriteAll(client_fd, "0\r\n\r\n");
+				} catch (const std::exception &) {
+					// A stream cannot change its HTTP status after the headers
+					// were sent; closing the connection signals the truncation.
+				}
+				break;
+			}
+			if (response.status == 413) {
+				// Deliver the rejection before closing a socket with unread request data.
+				shutdown(client_fd, SHUTDOWN_WRITE);
+#ifdef _WIN32
+				u_long nonblocking = 1;
+				auto nonblocking_result = ioctlsocket(client_fd, FIONBIO, &nonblocking);
+#endif
+				auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+				size_t drained = 0;
+				while (drained < size_t(8) * 1048576 && std::chrono::steady_clock::now() < deadline) {
+#ifdef _WIN32
+					if (nonblocking_result != 0) {
+						break;
+					}
+					WSAPOLLFD pending {client_fd, POLLRDNORM, 0};
+					if (WSAPoll(&pending, 1, 100) <= 0) {
+						break;
+					}
+#else
+					pollfd pending {client_fd, POLLIN, 0};
+					if (poll(&pending, 1, 100) <= 0) {
+						break;
+					}
+#endif
+					char discard[8192];
+#ifdef _WIN32
+					auto n = Receive(client_fd, discard, sizeof(discard));
+#else
+					auto n = Receive(client_fd, discard, sizeof(discard), MSG_DONTWAIT);
+#endif
+					if (n <= 0) {
+						break;
+					}
+					drained += static_cast<size_t>(n);
+				}
+				break;
+			}
+			if (!keep_alive) {
+				break;
+			}
 		}
 	} catch (const std::exception &ex) {
-		// never let a request-handler exception escape a connection thread:
-		// an uncaught exception there would std::terminate the whole process
+		// never let a handler exception escape a connection thread
+		HttpResponse response;
 		response.status = 500;
 		response.headers["Content-Type"] = "application/json";
 		response.body = "{\"error\":{\"code\":\"500\",\"message\":\"" + JsonEscape(ex.what()) + "\"}}";
+		WriteAll(client_fd, response.ToWire());
 	} catch (...) {
+		HttpResponse response;
 		response.status = 500;
 		response.headers["Content-Type"] = "application/json";
 		response.body = "{\"error\":{\"code\":\"500\",\"message\":\"internal error\"}}";
-	}
-	if (!response.headers.count("Content-Type")) {
-		response.headers["Content-Type"] = response.status >= 400 ? "application/json" : "text/plain";
-	}
-	std::string wire = response.ToWire();
-	// best-effort write (ignore partial-write edge cases for v0.1)
-	const char *data = wire.data();
-	size_t remaining = wire.size();
-	while (remaining > 0) {
-#ifdef MSG_NOSIGNAL
-		constexpr int flags = MSG_NOSIGNAL;
-#else
-		constexpr int flags = 0;
-#endif
-		auto n = send(client_fd, data, static_cast<int>(std::min(remaining, size_t(INT_MAX))), flags);
-		if (n <= 0) {
-			break;
-		}
-		data += n;
-		remaining -= static_cast<size_t>(n);
-	}
-	if (response.status == 413) {
-		// Deliver the rejection before closing a socket with unread request data.
-		// Bounded draining avoids a TCP reset masking the 413 for uploading clients.
-		shutdown(client_fd, SHUTDOWN_WRITE);
-#ifdef _WIN32
-		u_long nonblocking = 1;
-		auto nonblocking_result = ioctlsocket(client_fd, FIONBIO, &nonblocking);
-#endif
-		auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-		size_t drained = 0;
-		while (drained < size_t(8) * 1048576 && std::chrono::steady_clock::now() < deadline) {
-#ifdef _WIN32
-			if (nonblocking_result != 0) {
-				break;
-			}
-			WSAPOLLFD pending {client_fd, POLLRDNORM, 0};
-			if (WSAPoll(&pending, 1, 100) <= 0) {
-				break;
-			}
-#else
-			pollfd pending {client_fd, POLLIN, 0};
-			if (poll(&pending, 1, 100) <= 0) {
-				break;
-			}
-#endif
-			char discard[8192];
-#ifdef _WIN32
-			auto n = Receive(client_fd, discard, sizeof(discard));
-#else
-			auto n = Receive(client_fd, discard, sizeof(discard), MSG_DONTWAIT);
-#endif
-			if (n <= 0) {
-				break;
-			}
-			drained += static_cast<size_t>(n);
-		}
+		WriteAll(client_fd, response.ToWire());
 	}
 	CloseSocket(client_fd);
 }

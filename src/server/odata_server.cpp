@@ -3,12 +3,13 @@
 #include "auth/auth.hpp"
 #include "common/string_util.hpp"
 #include "compiler/sql_compiler.hpp"
-#include "execution/query_executor.hpp"
 #include "execution/write_executor.hpp"
 #include "execution/result_serializer.hpp"
 #include "metadata/metadata_generator.hpp"
 #include "parser/odata_parser.hpp"
 #include "server/http_server.hpp"
+#include "transport/local/local_executor.hpp"
+#include "transport/quack/quack_executor.hpp"
 
 #include "duckdb.hpp"
 #include "duckdb/main/connection.hpp"
@@ -17,7 +18,10 @@
 #include <cctype>
 #include <chrono>
 #include <ctime>
+#include <map>
+#include <set>
 #include <sstream>
+#include <stdexcept>
 
 namespace duckdb_odata {
 
@@ -68,8 +72,8 @@ HttpResponse MakeJson(int status, const std::string &body) {
 	return resp;
 }
 
-std::string EntityContextUri(const ODataServerState &state, const std::string &entity_name, bool single_entity) {
-	std::string ctx = state.base_path + "/$metadata#" + entity_name;
+std::string EntityContextUri(const std::string &base_path, const std::string &entity_name, bool single_entity) {
+	std::string ctx = base_path + "/$metadata#" + entity_name;
 	if (single_entity) {
 		ctx += "/$entity";
 	}
@@ -88,12 +92,10 @@ bool ParseAddress(const std::string &address, std::string &host, int &port, std:
 		port = 0; // OS assigns a free port
 		return true;
 	}
-	// strip scheme
 	auto scheme = a.find("://");
 	if (scheme != std::string::npos) {
 		a = a.substr(scheme + 3);
 	}
-	// host[:port][/path]
 	auto slash = a.find('/');
 	std::string hostport = slash == std::string::npos ? a : a.substr(0, slash);
 	std::string rest = slash == std::string::npos ? "" : a.substr(slash + 1);
@@ -123,14 +125,13 @@ struct Route {
 	bool health = false;
 	bool invalid_key = false;
 	std::string entity;
-	std::vector<std::string> keys; // populated for entity(key)
-	std::string rest;              // remaining path (future: navigation)
+	std::vector<std::string> keys;
+	std::string rest; // remaining path (future: navigation)
 };
 
-Route ParseRoute(const ODataServerState &state, const std::string &full_path) {
+Route ParseRoute(const std::string &base_path, const std::string &full_path) {
 	Route route;
 	std::string path = full_path;
-	// strip base path prefix (case-sensitive but compare insensitive)
 	if (path == "/health") {
 		route.health = true;
 		return route;
@@ -139,13 +140,13 @@ Route ParseRoute(const ODataServerState &state, const std::string &full_path) {
 		route.service_doc = true;
 		return route;
 	}
-	auto base = state.base_path;
+	auto base = base_path;
 	if (base.empty()) {
 		base = "/";
 	}
 	if (base != "/") {
 		if (ToLower(path).find(ToLower(base)) != 0) {
-			return route; // not under base path
+			return route;
 		}
 		path = path.substr(base.size());
 		if (path.empty() || path[0] != '/') {
@@ -167,7 +168,6 @@ Route ParseRoute(const ODataServerState &state, const std::string &full_path) {
 		return route;
 	}
 	std::string remaining = path.substr(1);
-	// split off entity and any parenthesized key
 	size_t i = 0;
 	while (i < remaining.size() && remaining[i] != '(' && remaining[i] != '/') {
 		i++;
@@ -177,7 +177,6 @@ Route ParseRoute(const ODataServerState &state, const std::string &full_path) {
 		return route;
 	}
 	if (remaining[i] == '(') {
-		// find matching close paren
 		size_t close = std::string::npos;
 		bool quoted = false;
 		for (size_t j = i + 1; j < remaining.size(); j++) {
@@ -204,10 +203,9 @@ Route ParseRoute(const ODataServerState &state, const std::string &full_path) {
 		route.invalid_key = key_part.empty() || !route.rest.empty();
 		return route;
 	}
-	// '/key' style: treat as key too
 	route.rest = remaining.substr(i);
 	if (!route.rest.empty()) {
-		route.rest = route.rest.substr(1); // strip '/'
+		route.rest = route.rest.substr(1);
 		if (!route.rest.empty()) {
 			route.keys.push_back(route.rest);
 		}
@@ -215,8 +213,6 @@ Route ParseRoute(const ODataServerState &state, const std::string &full_path) {
 	return route;
 }
 
-// The set of recognized $ system query options (v0.1: query options only;
-// $expand/$apply/$search/$skiptoken are intentionally rejected with 400).
 bool IsSystemOption(const std::string &name) {
 	return name == "$select" || name == "$filter" || name == "$orderby" || name == "$top" || name == "$skip" ||
 	       name == "$count" || name == "$format" || name == "$skiptoken";
@@ -266,44 +262,172 @@ EdmEntity ApplyColumnPolicy(EdmEntity entity, const EntityBinding &binding) {
 	return entity;
 }
 
-std::string NextLink(const HttpRequest &request, int64_t next_skip) {
-	std::string query = request.raw_query;
+std::string NextLink(const std::string &path, const std::string &raw_query, int64_t next_skip) {
+	std::string query;
+	for (auto &pair : ParseQueryString(raw_query)) {
+		auto name = ToLower(pair.first);
+		if (name == "$skip" || name == "$skiptoken") {
+			continue;
+		}
+		if (!query.empty()) {
+			query += "&";
+		}
+		query += pair.first + "=" + pair.second;
+	}
 	if (!query.empty()) {
 		query += "&";
 	}
-	return request.path + "?" + query + "$skip=" + std::to_string(next_skip);
+	return path + "?" + query + "$skip=" + std::to_string(next_skip);
+}
+
+// Immutable-per-request copy of the server state: avoids holding `mu` for the
+// duration of a query while still seeing a consistent policy snapshot.
+struct RequestConfig {
+	AuthConfig auth;
+	std::vector<AuthCredential> credentials;
+	std::map<std::string, std::set<std::string>> grants;
+	std::vector<RowPolicy> row_policies;
+	std::vector<EntityBinding> bindings;
+	std::string base_path;
+	std::string database;
+	RemoteBackendConfig remote;
+	bool read_only = true;
+	bool streaming = true;
+	int64_t max_top = 10000;
+	int64_t max_filter_depth = 64;
+	int64_t max_response_bytes = 104857600;
+	int64_t query_timeout_ms = 0;
+	int64_t page_size = 0;
+	int64_t max_concurrent_queries = 0;
+};
+
+RequestConfig SnapshotConfig(ODataServerState &state) {
+	RequestConfig cfg;
+	std::lock_guard<std::mutex> lock(state.mu);
+	cfg.auth = state.auth;
+	cfg.credentials = state.credentials;
+	cfg.grants = state.grants;
+	cfg.row_policies = state.row_policies;
+	cfg.bindings = state.bindings;
+	cfg.base_path = state.base_path;
+	cfg.database = state.database;
+	cfg.remote = state.remote;
+	cfg.read_only = state.read_only;
+	cfg.streaming = state.streaming;
+	cfg.max_top = state.max_top;
+	cfg.max_filter_depth = state.max_filter_depth;
+	cfg.max_response_bytes = state.max_response_bytes;
+	cfg.query_timeout_ms = state.query_timeout_ms;
+	cfg.page_size = state.page_size;
+	cfg.max_concurrent_queries = state.max_concurrent_queries;
+	return cfg;
+}
+
+// Empty grants == v0.1 compatibility (no policy configured). Once grants exist
+// for any entity, access is denied unless user/entity (or a wildcard) matches.
+bool GrantAllows(const RequestConfig &cfg, const AuthIdentity &identity, const std::string &entity,
+                 const std::string &privilege) {
+	if (cfg.grants.empty()) {
+		return true;
+	}
+	auto has_privilege = [&](const std::string &user, const std::string &target) {
+		auto it = cfg.grants.find(user);
+		if (it == cfg.grants.end()) {
+			return false;
+		}
+		auto &entries = it->second;
+		return entries.count(privilege + "@" + target) > 0 || entries.count(privilege + "@*") > 0 ||
+		       entries.count(std::string("*") + "@" + target) > 0 || entries.count("*@*") > 0;
+	};
+	return has_privilege(ToLower(identity.user), ToLower(entity)) || has_privilege("*", ToLower(entity)) ||
+	       has_privilege(ToLower(identity.user), "*") || has_privilege("*", "*");
+}
+
+std::string PrivilegeForMethod(const std::string &method) {
+	if (method == "POST") {
+		return "INSERT";
+	}
+	if (method == "PUT" || method == "PATCH") {
+		return "UPDATE";
+	}
+	if (method == "DELETE") {
+		return "DELETE";
+	}
+	return "SELECT";
+}
+
+// Build a tenant predicate from the configured row policies and the identity
+// produced by authentication. Column names are checked against the exposed
+// entity model before being quoted into SQL.
+bool BuildRowFilter(const RequestConfig &cfg, const AuthIdentity &identity, const EdmEntity &entity,
+                    std::string &predicate, std::string &error) {
+	for (auto &policy : cfg.row_policies) {
+		if (ToLower(policy.entity) != ToLower(entity.name)) {
+			continue;
+		}
+		auto column = ToLower(policy.column);
+		bool found = false;
+		for (auto &property : entity.properties) {
+			if (ToLower(property.name) == column) {
+				found = true;
+				break;
+			}
+		}
+		if (!found) {
+			error = "row policy column '" + policy.column + "' is not exposed on entity '" + entity.name + "'";
+			return false;
+		}
+		if (identity.tenant.empty()) {
+			error = "tenant identity is required for row-level security on entity '" + entity.name + "'";
+			return false;
+		}
+		if (!predicate.empty()) {
+			predicate += " AND ";
+		}
+		predicate += QuoteIdentifier(policy.column) + " = " + QuoteStringLiteral(identity.tenant);
+	}
+	return true;
+}
+
+std::unique_ptr<duckdb::QueryResult> ExecuteCompiled(duckdb::Connection &con, const RequestConfig &cfg,
+                                                     const CompiledQuery &compiled) {
+	if (cfg.remote.enabled) {
+		QuackExecutor executor(cfg.remote.endpoint, cfg.remote.alias, cfg.remote.token);
+		return executor.Execute(con, compiled, cfg.query_timeout_ms);
+	}
+	LocalDuckDBExecutor executor;
+	return executor.Execute(con, compiled, cfg.query_timeout_ms);
 }
 
 } // namespace
 
 // start/stop implementations (socket backend)
-bool StartODataServer(ODataServerState &state, const std::string &address, const std::string &token,
-                      const std::string &base_path, int64_t max_top, int64_t max_filter_depth,
-                      int64_t max_response_bytes, int64_t query_timeout_ms, int64_t page_size,
-                      int64_t max_concurrent_queries, bool read_only, std::string &error) {
+bool StartODataServer(ODataServerState &state, const ODataServeConfig &config, std::string &error) {
 	std::lock_guard<std::mutex> lock(state.mu);
 	if (state.running) {
 		error = "server is already running";
 		return false;
 	}
+	AuthScheme scheme;
+	if (!ParseAuthScheme(config.auth_scheme, scheme)) {
+		error = "unknown authentication scheme '" + config.auth_scheme + "'";
+		return false;
+	}
 	std::string host;
 	int port = 0;
 	std::string path;
-	if (!ParseAddress(address, host, port, path)) {
-		error = "invalid server address: '" + address + "'";
+	if (!ParseAddress(config.address, host, port, path)) {
+		error = "invalid server address: '" + config.address + "'";
 		return false;
 	}
 	auto server = std::make_shared<SocketHttpServer>();
-	// The registry keeps `state` alive for the process lifetime (v0.1).
 	if (!server->Start(host, port,
 	                   [&state](const HttpRequest &request) { return HandleODataRequest(state, request); })) {
 		error = "could not bind to " + host + ":" + std::to_string(port);
 		return false;
 	}
-	// report the effective endpoint (port may have been auto-assigned)
 	port = server->GetBoundPort();
 	if (host == "0.0.0.0" || host == "::") {
-		// 0.0.0.0 is not a usable connect target; advertise localhost
 		state.listen_url = "http://localhost:" + std::to_string(port);
 		state.listen_uri = "odata:localhost";
 	} else {
@@ -312,22 +436,28 @@ bool StartODataServer(ODataServerState &state, const std::string &address, const
 	}
 	state.host = host;
 	state.port = port;
-	state.base_path = base_path.empty() ? path : base_path;
-	state.token = token;
-	state.read_only = read_only;
-	state.max_top = max_top;
-	state.max_filter_depth = max_filter_depth;
-	state.max_response_bytes = max_response_bytes;
-	state.query_timeout_ms = query_timeout_ms;
-	state.page_size = page_size;
-	state.max_concurrent_queries = max_concurrent_queries;
+	state.base_path = config.base_path.empty() ? path : config.base_path;
+	state.auth.scheme = scheme;
+	state.auth.token = config.token;
+	state.auth.jwt_secret = config.jwt_secret;
+	state.read_only = config.read_only;
+	state.database = config.database;
+	state.streaming = config.streaming;
+	state.remote = config.remote;
+	state.max_top = config.max_top;
+	state.max_filter_depth = config.max_filter_depth;
+	state.max_response_bytes = config.max_response_bytes;
+	state.query_timeout_ms = config.query_timeout_ms;
+	state.page_size = config.page_size;
+	state.max_concurrent_queries = config.max_concurrent_queries;
 	state.active_queries = 0;
 	state.server = server;
 	state.running = true;
 	state.started_at = "now";
-	state.started_address = address.empty() ? state.listen_url : address;
+	state.started_address = config.address.empty() ? state.listen_url : config.address;
 	return true;
 }
+
 void StopODataServer(ODataServerState &state) {
 	std::lock_guard<std::mutex> lock(state.mu);
 	if (state.server) {
@@ -338,19 +468,22 @@ void StopODataServer(ODataServerState &state) {
 }
 
 HttpResponse HandleODataRequest(ODataServerState &state, const HttpRequest &request) {
+	auto cfg = SnapshotConfig(state);
 	const bool writing =
 	    request.method == "POST" || request.method == "PATCH" || request.method == "PUT" || request.method == "DELETE";
-	// auth
-	{
-		std::lock_guard<std::mutex> lock(state.mu);
-		if (!state.token.empty() && !CheckBearerToken(request.GetHeader("Authorization"), state.token)) {
-			return MakeError(401, "Unauthorized", "missing or invalid bearer token");
-		}
-		if (request.method != "GET" && (!writing || state.read_only)) {
-			return MakeError(405, "MethodNotAllowed", "write method disabled or unsupported");
-		}
+
+	// Authentication always runs before routing / parsing / SQL (2.7.1).
+	auto identity = AuthenticateRequest(request, cfg.auth, cfg.credentials);
+	if (!identity.authenticated) {
+		auto response = MakeError(401, "Unauthorized", "missing or invalid credentials");
+		response.headers["WWW-Authenticate"] =
+		    AuthSchemeName(cfg.auth.scheme) == "basic" ? "Basic realm=\"odata\"" : "Bearer";
+		return response;
 	}
-	auto route = ParseRoute(state, request.path);
+	if (request.method != "GET" && (!writing || cfg.read_only)) {
+		return MakeError(405, "MethodNotAllowed", "write method disabled or unsupported");
+	}
+	auto route = ParseRoute(cfg.base_path, request.path);
 	if (writing && (route.health || route.service_doc || route.metadata || route.entity.empty())) {
 		return MakeError(405, "MethodNotAllowed", "writes require an entity resource");
 	}
@@ -360,25 +493,26 @@ HttpResponse HandleODataRequest(ODataServerState &state, const HttpRequest &requ
 	if (route.health) {
 		return MakeJson(200, "{\"status\":\"ok\"}");
 	}
-
-	// build binding list snapshot
-	std::vector<EntityBinding> bindings;
-	{
-		std::lock_guard<std::mutex> lock(state.mu);
-		bindings = state.bindings;
-	}
-	if (bindings.empty()) {
+	if (cfg.bindings.empty()) {
 		return MakeError(404, "NotFound", "no entity sets are exposed (call odata_expose first)");
 	}
 
 	duckdb::Connection con(state.db);
+	if (!cfg.database.empty()) {
+		auto use_result = con.Query("USE " + QuoteIdentifier(cfg.database));
+		if (use_result->HasError()) {
+			return MakeError(500, "InvalidDatabase", use_result->GetError());
+		}
+	}
 
 	if (route.service_doc) {
 		MetadataGenerator gen(con);
-		std::string body = "{\"@odata.context\":\"" + state.base_path + "/$metadata\",\"value\":[";
+		std::string body = "{\"@odata.context\":\"" + JsonEscape(cfg.base_path + "/$metadata") + "\",\"value\":[";
 		bool first = true;
-		for (auto &e : bindings) {
-			// only list entities whose tables resolve
+		for (auto &e : cfg.bindings) {
+			if (!GrantAllows(cfg, identity, e.name, "SELECT")) {
+				continue;
+			}
 			try {
 				gen.BuildEntity(e);
 			} catch (...) {
@@ -398,12 +532,14 @@ HttpResponse HandleODataRequest(ODataServerState &state, const HttpRequest &requ
 	if (route.metadata) {
 		MetadataGenerator gen(con);
 		EdmModel model;
-		for (auto &e : bindings) {
+		for (auto &e : cfg.bindings) {
+			if (!GrantAllows(cfg, identity, e.name, "SELECT")) {
+				continue;
+			}
 			try {
 				model.entities.push_back(ApplyColumnPolicy(gen.BuildEntity(e), e));
-			} catch (const ODataParseException &ex) {
+			} catch (const ODataParseException &) {
 				// a bound table that no longer resolves: skip it in metadata
-				(void)ex;
 			}
 		}
 		HttpResponse resp;
@@ -417,10 +553,8 @@ HttpResponse HandleODataRequest(ODataServerState &state, const HttpRequest &requ
 	if (route.entity.empty()) {
 		return MakeError(404, "NotFound", "resource not found");
 	}
-
-	// find binding (case-insensitive)
 	const EntityBinding *found = nullptr;
-	for (auto &b : bindings) {
+	for (auto &b : cfg.bindings) {
 		if (ToLower(b.name) == ToLower(route.entity)) {
 			found = &b;
 			break;
@@ -429,34 +563,28 @@ HttpResponse HandleODataRequest(ODataServerState &state, const HttpRequest &requ
 	if (!found) {
 		return MakeError(404, "NotFound", "entity set '" + route.entity + "' is not exposed");
 	}
+	if (!GrantAllows(cfg, identity, found->name, PrivilegeForMethod(request.method))) {
+		return MakeError(403, "Forbidden", "no grant for entity set '" + found->name + "'");
+	}
+
 	auto active = state.active_queries.fetch_add(1);
-	if (state.max_concurrent_queries > 0 && active >= state.max_concurrent_queries) {
+	if (cfg.max_concurrent_queries > 0 && active >= cfg.max_concurrent_queries) {
 		state.active_queries.fetch_sub(1);
 		return MakeError(503, "ServerBusy", "maximum concurrent OData queries exceeded");
 	}
 	struct QuerySlot {
-		ODataServerState &state;
+		std::atomic<int64_t> &counter;
 		~QuerySlot() {
-			state.active_queries.fetch_sub(1);
+			counter.fetch_sub(1);
 		}
-	} query_slot {state};
+	} query_slot {state.active_queries};
 
-	// parse OData query options
 	ODataQuery query;
 	std::string filter_text;
 	query.entity_set = found->name;
 	for (auto &kv : request.query) {
-		std::string name = kv.first;
-		if (name.empty()) {
-			continue;
-		}
-		if (name[0] != '$') {
-			// non-system query options are ignored by v4 clients, but we only
-			// tolerate the documented set to avoid silent misparsing
-			continue;
-		}
-		if (!IsSystemOption(name)) {
-			return MakeError(400, "InvalidQuery", "unsupported system query option '" + name + "'");
+		if (!kv.first.empty() && kv.first[0] == '$' && !IsSystemOption(kv.first)) {
+			return MakeError(400, "InvalidQuery", "unsupported system query option '" + kv.first + "'");
 		}
 	}
 	try {
@@ -465,7 +593,7 @@ HttpResponse HandleODataRequest(ODataServerState &state, const HttpRequest &requ
 				query.select = ParseSelect(kv.second);
 			} else if (kv.first == "$filter") {
 				filter_text = kv.second;
-				if (!FilterWithinDepth(filter_text, state.max_filter_depth)) {
+				if (!FilterWithinDepth(filter_text, cfg.max_filter_depth)) {
 					throw ODataParseException("$filter exceeds odata_max_filter_depth");
 				}
 				query.filter = ParseFilter(kv.second);
@@ -492,29 +620,35 @@ HttpResponse HandleODataRequest(ODataServerState &state, const HttpRequest &requ
 	} catch (const ODataParseException &e) {
 		return MakeError(404, "NotFound", e.what());
 	}
-
-	// server-side top cap (design doc section 21)
-	if (writing) {
-		return ExecuteWrite(con, request, entity, route.keys, state.base_path);
+	std::string row_filter;
+	std::string policy_error;
+	if (!BuildRowFilter(cfg, identity, entity, row_filter, policy_error)) {
+		if (policy_error.find("tenant identity") != std::string::npos) {
+			return MakeError(403, "Forbidden", policy_error);
+		}
+		return MakeError(500, "InvalidPolicy", policy_error);
 	}
-	const int64_t odata_max_top = state.max_top;
+
+	if (writing) {
+		return ExecuteWrite(con, request, entity, route.keys, cfg.base_path);
+	}
+
 	// key lookup
 	if (!route.keys.empty()) {
 		if (!entity.has_key) {
 			return MakeError(400, "EntityHasNoKey", "entity set '" + entity.name + "' has no key configured");
 		}
 		if (route.keys.size() != 1) {
-			return MakeError(400, "InvalidKey", "compound keys are not supported in v0.1");
+			return MakeError(400, "InvalidKey", "compound keys are not supported");
 		}
-		CompiledQuery cq;
+		CompiledQuery compiled;
 		try {
 			SqlCompiler compiler;
-			cq = compiler.CompileByKey(query, entity, route.keys);
+			compiled = compiler.CompileByKey(query, entity, route.keys, row_filter);
 		} catch (const ODataParseException &e) {
 			return MakeError(400, "InvalidQuery", e.what());
 		}
-		LocalDuckDBExecutor executor;
-		auto result = executor.Execute(con, cq, state.query_timeout_ms);
+		auto result = ExecuteCompiled(con, cfg, compiled);
 		if (result->HasError()) {
 			return MakeError(500, "InternalError", result->GetError());
 		}
@@ -522,85 +656,138 @@ HttpResponse HandleODataRequest(ODataServerState &state, const HttpRequest &requ
 		if (!SerializeFirstRowMembers(*result, members)) {
 			return MakeError(404, "NotFound", "entity with key not found");
 		}
-		std::string body =
-		    "{\"@odata.context\":\"" + EntityContextUri(state, entity.name, true) + "\"," + members + "}";
+		std::string body = "{\"@odata.context\":\"" + JsonEscape(EntityContextUri(cfg.base_path, entity.name, true)) +
+		                   "\"," + members + "}";
 		return MakeJson(200, body);
 	}
 
 	// collection query
-	CompiledQuery cq;
-	CompiledQuery cq_count;
 	bool server_paged = false;
+	if (cfg.page_size > 0 && query.top < 0) {
+		query.top = cfg.page_size;
+		server_paged = true;
+	}
+	const bool emit_count = query.count;
+	const int64_t requested_top = query.top;
+	const int64_t current_skip = query.skip < 0 ? 0 : query.skip;
+	// A window COUNT is computed in the same query as the rows, so the count
+	// and the page always observe the same snapshot. When server paging is on,
+	// the hidden count also replaces the second COUNT query used for nextLink.
+	const bool need_count = query.count || server_paged;
+	query.count = need_count;
+	CompiledQuery compiled;
 	try {
 		SqlCompiler compiler;
-		int64_t effective_page_size = state.page_size;
-		if (effective_page_size > 0 && query.top < 0) {
-			query.top = effective_page_size;
-			server_paged = true;
-		}
-		cq = compiler.CompileCollection(query, entity, odata_max_top);
-		if (query.count) {
-			cq_count = compiler.CompileCount(query, entity);
-		}
+		compiled = compiler.CompileCollection(query, entity, cfg.max_top, row_filter);
 	} catch (const ODataParseException &e) {
 		return MakeError(400, "InvalidQuery", e.what());
 	}
 
-	LocalDuckDBExecutor executor;
-	std::string body = "{\"@odata.context\":\"" + EntityContextUri(state, entity.name, false) + "\"";
-	int64_t response_count = -1;
-
-	if (query.count) {
-		// design doc section 22: v0.1 may run a second query for the count
-		auto count_result = executor.Execute(con, cq_count, state.query_timeout_ms);
-		if (count_result->HasError()) {
-			return MakeError(500, "InternalError", count_result->GetError());
-		}
-		auto count_chunk = count_result->Fetch();
-		if (count_chunk && count_chunk->size() > 0) {
-			auto v = count_chunk->GetValue(0, 0);
-			response_count = v.GetValue<int64_t>();
-			body += ",\"@odata.count\":" + ValueToJson(v);
-		} else {
-			response_count = 0;
-			body += ",\"@odata.count\":0";
-		}
-	}
-
-	auto result = executor.Execute(con, cq, state.query_timeout_ms);
+	auto result = ExecuteCompiled(con, cfg, compiled);
 	if (result->HasError()) {
 		return MakeError(500, "InternalError", result->GetError());
 	}
-	uint64_t rows = 0;
-	std::string rows_json = SerializeRows(*result, rows);
-	if (state.max_response_bytes >= 0 &&
-	    static_cast<int64_t>(body.size() + rows_json.size() + 16) > state.max_response_bytes) {
-		return MakeError(413, "ResponseTooLarge", "response exceeds odata_max_response_bytes");
+
+	std::vector<std::string> skip_columns;
+	if (!compiled.count_column.empty()) {
+		skip_columns.push_back(compiled.count_column);
 	}
-	bool has_more = false;
-	if (server_paged && rows == static_cast<uint64_t>(query.top)) {
-		int64_t count = response_count;
-		if (count < 0) {
-			SqlCompiler compiler;
-			auto more_count = executor.Execute(con, compiler.CompileCount(query, entity), state.query_timeout_ms);
-			if (more_count->HasError()) {
-				return MakeError(500, "InternalError", more_count->GetError());
+	auto response = MakeJson(200, "");
+	if (cfg.streaming) {
+		// DataChunk -> JSON -> HTTP chunked transfer. Only a bounded chunk is
+		// held in memory at a time regardless of the result set size.
+		auto context_uri = EntityContextUri(cfg.base_path, entity.name, false);
+		auto count_column = compiled.count_column;
+		auto path = request.path;
+		auto raw_query = request.raw_query;
+		auto max_bytes = cfg.max_response_bytes;
+		// std::function needs a copyable closure: share the result handle.
+		auto shared_result = std::shared_ptr<duckdb::QueryResult>(std::move(result));
+		response.stream = [shared_result, skip_columns, count_column, emit_count, need_count, server_paged,
+		                   requested_top, current_skip, context_uri, path, raw_query,
+		                   max_bytes](const HttpChunkWriter &write) {
+			size_t emitted = 0;
+			auto emit = [&](const std::string &fragment) {
+				emitted += fragment.size();
+				if (max_bytes >= 0 && static_cast<int64_t>(emitted) > max_bytes) {
+					throw std::runtime_error("response exceeds odata_max_response_bytes");
+				}
+				write(fragment);
+			};
+			auto first = shared_result->Fetch();
+			int64_t count = 0;
+			if (need_count && first && first->size() > 0) {
+				auto count_index = FindColumnIndex(*shared_result, count_column);
+				if (count_index < shared_result->ColumnCount()) {
+					count = first->GetValue(count_index, 0).GetValue<int64_t>();
+				}
 			}
-			auto chunk = more_count->Fetch();
-			if (chunk && chunk->size() > 0) {
-				count = chunk->GetValue(0, 0).GetValue<int64_t>();
+			uint64_t rows = 0;
+			std::string prefix = "{\"@odata.context\":\"" + JsonEscape(context_uri) + "\"";
+			if (emit_count) {
+				prefix += ",\"@odata.count\":" + std::to_string(count);
 			}
+			prefix += ",\"value\":[";
+			emit(prefix);
+			if (first) {
+				emit(SerializeChunkRows(*first, *shared_result, rows, skip_columns));
+			}
+			while (true) {
+				auto chunk = shared_result->Fetch();
+				if (!chunk) {
+					break;
+				}
+				emit(SerializeChunkRows(*chunk, *shared_result, rows, skip_columns));
+			}
+			std::string suffix = "]";
+			if (server_paged && requested_top >= 0 && rows == static_cast<uint64_t>(requested_top) &&
+			    count > current_skip + static_cast<int64_t>(rows)) {
+				suffix += ",\"@odata.nextLink\":\"" +
+				          JsonEscape(NextLink(path, raw_query, current_skip + static_cast<int64_t>(rows))) + "\"";
+			}
+			suffix += "}";
+			emit(suffix);
+		};
+		return response;
+	}
+
+	// Buffered path (odata_streaming = false): same serializer, whole document.
+	int64_t count = 0;
+	auto first_chunk = result->Fetch();
+	if (need_count && first_chunk && first_chunk->size() > 0) {
+		auto count_index = FindColumnIndex(*result, compiled.count_column);
+		if (count_index < result->ColumnCount()) {
+			count = first_chunk->GetValue(count_index, 0).GetValue<int64_t>();
 		}
-		int64_t current_skip = query.skip < 0 ? 0 : query.skip;
-		has_more = count > current_skip + static_cast<int64_t>(rows);
 	}
-	if (has_more) {
-		int64_t current_skip = query.skip < 0 ? 0 : query.skip;
-		body +=
-		    ",\"@odata.nextLink\":\"" + JsonEscape(NextLink(request, current_skip + static_cast<int64_t>(rows))) + "\"";
+	uint64_t rows = 0;
+	std::string rows_json;
+	if (first_chunk) {
+		rows_json = SerializeChunkRows(*first_chunk, *result, rows, skip_columns);
+	}
+	while (true) {
+		auto chunk = result->Fetch();
+		if (!chunk) {
+			break;
+		}
+		rows_json += SerializeChunkRows(*chunk, *result, rows, skip_columns);
+	}
+	std::string body =
+	    "{\"@odata.context\":\"" + JsonEscape(EntityContextUri(cfg.base_path, entity.name, false)) + "\"";
+	if (emit_count) {
+		body += ",\"@odata.count\":" + std::to_string(count);
+	}
+	if (server_paged && requested_top >= 0 && rows == static_cast<uint64_t>(requested_top) &&
+	    count > current_skip + static_cast<int64_t>(rows)) {
+		body += ",\"@odata.nextLink\":\"" +
+		        JsonEscape(NextLink(request.path, request.raw_query, current_skip + static_cast<int64_t>(rows))) + "\"";
 	}
 	body += ",\"value\":[" + rows_json + "]}";
-	return MakeJson(200, body);
+	if (cfg.max_response_bytes >= 0 && static_cast<int64_t>(body.size()) > cfg.max_response_bytes) {
+		return MakeError(413, "ResponseTooLarge", "response exceeds odata_max_response_bytes");
+	}
+	response.body = std::move(body);
+	return response;
 }
 
 } // namespace duckdb_odata

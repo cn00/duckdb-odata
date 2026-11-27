@@ -213,14 +213,35 @@ std::string ExpressionCompiler::CompileUnary(const UnaryExpr &expr) {
 }
 
 std::string ExpressionCompiler::CompileLiteral(const LiteralExpr &expr, const std::string &target_duckdb_type) {
+	auto bind = [&](duckdb::Value value) {
+		if (parameters) {
+			parameters->push_back(std::move(value));
+			return std::string("?");
+		}
+		return std::string();
+	};
 	switch (expr.literal_kind) {
 	case LiteralKind::NULL_VALUE:
 		return "NULL";
-	case LiteralKind::BOOLEAN:
+	case LiteralKind::BOOLEAN: {
+		auto placeholder = bind(duckdb::Value::BOOLEAN(expr.boolean));
+		if (!placeholder.empty()) {
+			return placeholder;
+		}
 		return expr.boolean ? "TRUE" : "FALSE";
-	case LiteralKind::INTEGER:
+	}
+	case LiteralKind::INTEGER: {
+		auto placeholder = bind(duckdb::Value::BIGINT(expr.integer));
+		if (!placeholder.empty()) {
+			return placeholder;
+		}
 		return std::to_string(expr.integer);
+	}
 	case LiteralKind::FLOAT: {
+		auto placeholder = bind(duckdb::Value::DOUBLE(expr.real));
+		if (!placeholder.empty()) {
+			return placeholder;
+		}
 		std::string s = std::to_string(expr.real);
 		if (s.find('.') == std::string::npos && s.find('e') == std::string::npos && s.find('E') == std::string::npos) {
 			s += ".0";
@@ -229,11 +250,18 @@ std::string ExpressionCompiler::CompileLiteral(const LiteralExpr &expr, const st
 	}
 	case LiteralKind::STRING: {
 		auto base = BaseTypeOf(target_duckdb_type);
+		auto placeholder = bind(duckdb::Value(expr.str));
+		if (!placeholder.empty()) {
+			// Numeric/temporal columns need an explicit cast; the type name
+			// comes from the entity model, never from the URL.
+			if (!base.empty() && !IsStringBase(base)) {
+				return "CAST(" + placeholder + " AS " + target_duckdb_type + ")";
+			}
+			return placeholder;
+		}
 		if (base.empty() || IsStringBase(base)) {
 			return QuoteStringLiteral(expr.str);
 		}
-		// numeric / temporal column: cast the string literal explicitly so the
-		// comparison is type-correct (e.g. date columns vs '2026-01-01')
 		return "CAST(" + QuoteStringLiteral(expr.str) + " AS " + target_duckdb_type + ")";
 	}
 	}

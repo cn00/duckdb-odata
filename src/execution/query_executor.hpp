@@ -1,9 +1,9 @@
 //===----------------------------------------------------------------------===//
 // odata / execution / query executor
 //
-// Execution backend abstraction (design doc section 31). v0.1 ships the local
-// DuckDB executor; a QuackExecutor slots in behind the same interface in a
-// later version.
+// ExecutionBackend contract (design doc section 31). Implementations live in
+// src/transport/local (local DuckDB) and src/transport/quack (remote DuckDB
+// via Quack). The compiler, metadata and serializer layers are shared by both.
 //===----------------------------------------------------------------------===//
 #pragma once
 
@@ -28,16 +28,6 @@ public:
 	// Execute a compiled query against the given connection. The returned
 	// QueryResult owns its data independent of further calls.
 	virtual std::unique_ptr<duckdb::QueryResult> Execute(duckdb::Connection &con, const CompiledQuery &query) const = 0;
-};
-
-// Local execution: runs the SQL directly on the DuckDB connection.
-class LocalDuckDBExecutor : public QueryExecutor {
-public:
-	std::unique_ptr<duckdb::QueryResult> Execute(duckdb::Connection &con, const CompiledQuery &query) const override;
-	// Runs the query locally and interrupts the connection when the deadline
-	// expires. A timeout of zero disables the deadline.
-	std::unique_ptr<duckdb::QueryResult> Execute(duckdb::Connection &con, const CompiledQuery &query,
-	                                             int64_t timeout_ms) const;
 };
 
 } // namespace duckdb_odata

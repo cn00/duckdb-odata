@@ -30,10 +30,10 @@ What a client can rely on in the current version, and what is staged.
 | `$orderby=name desc,id asc` | ✅ | direction keywords `asc`/`desc` |
 | `$top=n` | ✅ | capped by `odata_max_top` |
 | `$skip=n` | ✅ | |
-| `$count=true` | ✅ | runs a second `COUNT(*)` query (MVP, documented) |
+| `$count=true` | ✅ | window `COUNT(*) OVER ()` in the data query (one snapshot) |
 | `$format=json` | ✅ tolerated | others rejected with 400 |
 | `$expand`, `$search`, `$apply`, `$skiptoken`, … | ❌ 400 | staged |
-| `@odata.nextLink` pagination | ⏳ v0.2 |
+| `@odata.nextLink` pagination | ✅ | `odata_page_size` server-driven paging |
 
 ## `$filter` grammar
 
@@ -104,9 +104,13 @@ DuckDB → EDM mapping (see `src/metadata/edm_model.*`):
   `@odata.count` when `$count=true`, `value` arrays, OData error payloads
   `{"error":{"code","message"}}`.
 
-## Known v0.1 limitations
+## Known limitations
 
-- responses are fully buffered before sending (streaming staged for v0.2);
-- `odata_query_timeout_ms` is accepted as a setting but not yet enforced;
-- `odata_max_response_bytes` is enforced as a guardrail, not a hard cap;
+- `odata_streaming=true` (default) sends chunked JSON per DataChunk; set it to
+  `false` for fully buffered responses. DuckDB's `QueryResult` itself is still
+  materialized by the engine — only JSON encoding and HTTP sending are incremental.
+- `odata_query_timeout_ms` interrupts local queries; remote Quack queries rely
+  on the remote side's timeout.
+- `odata_max_response_bytes` returns 413 for buffered responses; for streamed
+  responses an over-limit document truncates the connection (status already sent).
 - non-scalar columns are not exposed.

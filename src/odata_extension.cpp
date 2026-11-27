@@ -20,6 +20,7 @@
 #include "parser/odata_parser.hpp"
 #include "server/odata_server.hpp"
 
+#include <initializer_list>
 #include <mutex>
 #include <utility>
 
@@ -140,6 +141,13 @@ struct ODataServeData : public TableFunctionData {
 	int64_t query_timeout_ms = 0;
 	int64_t page_size = 0;
 	int64_t max_concurrent_queries = 0;
+	bool streaming = true;
+	std::string database; // optional catalog selected for each request
+	std::string auth_scheme = "bearer";
+	std::string jwt_secret;
+	bool proxy = false;
+	std::string remote_endpoint;
+	std::string remote_token;
 	shared_ptr<DatabaseInstance> db; // keeps the instance alive while serving
 };
 
@@ -166,6 +174,22 @@ unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionBindInpu
 	if (it != input.named_parameters.end()) {
 		result->base_path = it->second.ToString();
 	}
+	it = input.named_parameters.find("database");
+	if (it != input.named_parameters.end() && !it->second.IsNull()) {
+		result->database = it->second.ToString();
+	}
+	it = input.named_parameters.find("auth");
+	if (it != input.named_parameters.end() && !it->second.IsNull()) {
+		result->auth_scheme = it->second.ToString();
+	}
+	it = input.named_parameters.find("jwt_secret");
+	if (it != input.named_parameters.end() && !it->second.IsNull()) {
+		result->jwt_secret = it->second.ToString();
+	}
+	it = input.named_parameters.find("streaming");
+	if (it != input.named_parameters.end() && !it->second.IsNull()) {
+		result->streaming = it->second.GetValue<bool>();
+	}
 	auto read_limit = [&context](const char *name, int64_t &out) {
 		Value value;
 		if (context.TryGetCurrentSetting(name, value) && !value.IsNull()) {
@@ -178,6 +202,10 @@ unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionBindInpu
 	read_limit("odata_query_timeout_ms", result->query_timeout_ms);
 	read_limit("odata_page_size", result->page_size);
 	read_limit("odata_max_concurrent_queries", result->max_concurrent_queries);
+	Value streaming;
+	if (context.TryGetCurrentSetting("odata_streaming", streaming) && !streaming.IsNull()) {
+		result->streaming = streaming.GetValue<bool>();
+	}
 	// quack_serve-style output: one row reporting the effective endpoint
 	return_types.push_back(LogicalType::VARCHAR);
 	names.emplace_back("listen_uri");
@@ -186,6 +214,38 @@ unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionBindInpu
 	return_types.push_back(LogicalType::VARCHAR);
 	names.emplace_back("auth_token");
 	return std::move(result);
+}
+
+duckdb_odata::ODataServeConfig BuildServeConfig(const ODataServeData &serve, const std::string &token) {
+	duckdb_odata::ODataServeConfig config;
+	config.address = serve.address;
+	config.token = token;
+	config.base_path = serve.base_path;
+	config.max_top = serve.max_top;
+	config.max_filter_depth = serve.max_filter_depth;
+	config.max_response_bytes = serve.max_response_bytes;
+	config.query_timeout_ms = serve.query_timeout_ms;
+	config.page_size = serve.page_size;
+	config.max_concurrent_queries = serve.max_concurrent_queries;
+	config.read_only = serve.read_only;
+	config.streaming = serve.streaming;
+	config.database = serve.database;
+	config.auth_scheme = serve.auth_scheme;
+	config.jwt_secret = serve.jwt_secret;
+	if (serve.proxy) {
+		config.remote.enabled = true;
+		config.remote.endpoint = serve.remote_endpoint;
+		config.remote.base_path = serve.base_path;
+		config.remote.token = serve.remote_token;
+	}
+	return config;
+}
+
+void ReportServerStart(DataChunk &output, const std::shared_ptr<duckdb_odata::ODataServerState> &state) {
+	SetOutputCardinality(output, 1);
+	output.data[0].SetValue(0, Value(state->listen_uri));
+	output.data[1].SetValue(0, Value(state->listen_url));
+	output.data[2].SetValue(0, Value(state->auth.token));
 }
 
 void ServeExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
@@ -204,17 +264,54 @@ void ServeExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk 
 	}
 	auto state = duckdb_odata::ODataServerRegistry::Get().GetOrCreate(*serve.db);
 	std::string error;
-	if (!duckdb_odata::StartODataServer(*state, serve.address, token, serve.base_path, serve.max_top,
-	                                    serve.max_filter_depth, serve.max_response_bytes, serve.query_timeout_ms,
-	                                    serve.page_size, serve.max_concurrent_queries, serve.read_only, error)) {
+	if (!duckdb_odata::StartODataServer(*state, BuildServeConfig(serve, token), error)) {
 		throw InvalidInputException("odata_serve failed: %s", error);
 	}
-	// bind data is const during execute; report the effective endpoint
-	// straight from the registry state (StartODataServer filled it in).
-	SetOutputCardinality(output, 1);
-	output.data[0].SetValue(0, Value(state->listen_uri));
-	output.data[1].SetValue(0, Value(state->listen_url));
-	output.data[2].SetValue(0, Value(state->token));
+	ReportServerStart(output, state);
+}
+
+// odata_proxy(remote_endpoint, base_path): Gateway deployment. Clients still
+// speak OData locally; the compiled SQL is executed by Quack on a remote
+// DuckDB through the same QueryExecutor interface.
+unique_ptr<FunctionData> ProxyBind(ClientContext &context, TableFunctionBindInput &input,
+                                   vector<LogicalType> &return_types, vector<ODataColumnName> &names) {
+	auto data = ServeBind(context, input, return_types, names);
+	auto &serve = data->Cast<ODataServeData>();
+	serve.proxy = true;
+	serve.remote_endpoint = input.inputs.empty() ? "" : input.inputs[0].ToString();
+	if (input.inputs.size() > 1) {
+		serve.base_path = input.inputs[1].ToString();
+	}
+	// By default the gateway listens locally on a free port; an optional third
+	// positional argument pins the local address (useful for deployments/tests).
+	serve.address = input.inputs.size() > 2 ? input.inputs[2].ToString() : "";
+	auto it = input.named_parameters.find("remote_token");
+	if (it != input.named_parameters.end() && !it->second.IsNull()) {
+		serve.remote_token = it->second.ToString();
+	}
+	return data;
+}
+
+void ProxyExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
+	auto &global = data_p.global_state->Cast<ODataGlobalState>();
+	if (global.done) {
+		return;
+	}
+	global.done = true;
+	auto &serve = data_p.bind_data->Cast<ODataServeData>();
+	if (serve.remote_endpoint.empty()) {
+		throw InvalidInputException("odata_proxy requires a quack:// endpoint");
+	}
+	std::string token = serve.token;
+	if (!serve.token_provided) {
+		token = duckdb_odata::GenerateAuthToken();
+	}
+	auto state = duckdb_odata::ODataServerRegistry::Get().GetOrCreate(*serve.db);
+	std::string error;
+	if (!duckdb_odata::StartODataServer(*state, BuildServeConfig(serve, token), error)) {
+		throw InvalidInputException("odata_proxy failed: %s", error);
+	}
+	ReportServerStart(output, state);
 }
 
 unique_ptr<FunctionData> CommonBind(ClientContext &context, ODataActionKind kind, TableFunctionBindInput &input,
@@ -551,7 +648,7 @@ void StatusExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk
 	std::string address =
 	    state && !state->listen_url.empty() ? state->listen_url : (state ? state->started_address : "");
 	std::string base_path = state ? state->base_path : "/odata";
-	bool token_required = state ? !state->token.empty() : false;
+	bool token_required = state ? !state->auth.token.empty() || !state->auth.jwt_secret.empty() : false;
 	idx_t entity_count = state ? state->bindings.size() : 0;
 
 	SetOutputCardinality(output, 1);
@@ -560,6 +657,118 @@ void StatusExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk
 	output.data[2].SetValue(0, Value(base_path));
 	output.data[3].SetValue(0, Value::BOOLEAN(token_required));
 	output.data[4].SetValue(0, Value::BIGINT((int64_t)entity_count));
+}
+
+// ---- authorization policy functions --------------------------------------
+
+enum class ODataPolicyKind { GRANT, REVOKE, CREDENTIAL, RLS };
+
+struct ODataPolicyData : TableFunctionData {
+	ODataPolicyKind kind;
+	std::string user;
+	std::string entity;
+	std::string privilege;
+	std::string tenant;
+	shared_ptr<DatabaseInstance> db;
+};
+
+unique_ptr<FunctionData> PolicyBind(ClientContext &context, ODataPolicyKind kind, TableFunctionBindInput &input,
+                                    vector<LogicalType> &return_types, vector<ODataColumnName> &names) {
+	auto result = make_uniq<ODataPolicyData>();
+	result->kind = kind;
+	result->db = context.db;
+	if (!input.inputs.empty()) {
+		result->user = input.inputs[0].ToString();
+	}
+	if (input.inputs.size() > 1) {
+		result->entity = input.inputs[1].ToString();
+	}
+	if (input.inputs.size() > 2) {
+		if (kind == ODataPolicyKind::CREDENTIAL) {
+			result->tenant = input.inputs[2].ToString();
+		} else {
+			result->privilege = input.inputs[2].ToString();
+		}
+	}
+	auto it = input.named_parameters.find("tenant");
+	if (it != input.named_parameters.end() && !it->second.IsNull()) {
+		result->tenant = it->second.ToString();
+	}
+	return_types.push_back(LogicalType::BOOLEAN);
+	names.emplace_back("Success");
+	return std::move(result);
+}
+
+void PolicyExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
+	SetOutputCardinality(output, 0);
+	auto &policy = data_p.bind_data->Cast<ODataPolicyData>();
+	auto state = GetStateFor(context);
+	std::lock_guard<std::mutex> lock(state->mu);
+	switch (policy.kind) {
+	case ODataPolicyKind::GRANT:
+	case ODataPolicyKind::REVOKE: {
+		if (policy.user.empty() || policy.entity.empty() || policy.privilege.empty()) {
+			throw InvalidInputException("odata_grant/odata_revoke require user, entity and privilege");
+		}
+		auto privilege = duckdb_odata::ToLower(policy.privilege);
+		if (privilege != "select" && privilege != "insert" && privilege != "update" && privilege != "delete" &&
+		    privilege != "*") {
+			throw InvalidInputException("unsupported OData privilege '" + policy.privilege + "'");
+		}
+		if (privilege == "select") {
+			privilege = "SELECT";
+		} else if (privilege == "insert") {
+			privilege = "INSERT";
+		} else if (privilege == "update") {
+			privilege = "UPDATE";
+		} else if (privilege == "delete") {
+			privilege = "DELETE";
+		} else {
+			privilege = "*";
+		}
+		auto user = duckdb_odata::ToLower(policy.user);
+		auto target = duckdb_odata::ToLower(policy.entity);
+		if (policy.kind == ODataPolicyKind::GRANT) {
+			state->grants[user].insert(privilege + "@" + target);
+		} else {
+			state->grants[user].erase(privilege + "@" + target);
+		}
+		break;
+	}
+	case ODataPolicyKind::CREDENTIAL: {
+		if (policy.user.empty() || policy.entity.empty()) {
+			throw InvalidInputException("odata_credential requires a user and a secret");
+		}
+		duckdb_odata::AuthCredential credential {policy.user, policy.entity, policy.tenant};
+		for (auto &existing : state->credentials) {
+			if (duckdb_odata::ToLower(existing.user) == duckdb_odata::ToLower(policy.user) &&
+			    existing.secret == policy.entity) {
+				existing = credential;
+				return;
+			}
+		}
+		state->credentials.push_back(std::move(credential));
+		break;
+	}
+	case ODataPolicyKind::RLS: {
+		if (policy.user.empty() || policy.entity.empty()) {
+			throw InvalidInputException("odata_rls requires an entity and a column");
+		}
+		duckdb_odata::RowPolicy row_policy {policy.user, policy.entity};
+		for (auto &existing : state->row_policies) {
+			if (duckdb_odata::ToLower(existing.entity) == duckdb_odata::ToLower(row_policy.entity)) {
+				existing = row_policy;
+				return;
+			}
+		}
+		state->row_policies.push_back(std::move(row_policy));
+		break;
+	}
+	}
+}
+
+unique_ptr<GlobalTableFunctionState> PolicyInit(ClientContext &context, TableFunctionInitInput &input) {
+	return make_uniq<ODataGlobalState>();
 }
 
 void RegisterOptions(DatabaseInstance &db) {
@@ -576,25 +785,46 @@ void RegisterOptions(DatabaseInstance &db) {
 	                          LogicalType::BIGINT, Value::BIGINT(0));
 	config.AddExtensionOption("odata_max_concurrent_queries", "Maximum concurrent OData queries (0 = disabled)",
 	                          LogicalType::BIGINT, Value::BIGINT(0));
+	config.AddExtensionOption("odata_streaming", "Stream entity collections as HTTP chunks", LogicalType::BOOLEAN,
+	                          Value::BOOLEAN(true));
 }
 
 void LoadInternal(ExtensionLoader &loader) {
 	RegisterOptions(loader.GetDatabaseInstance());
 
 	// odata_serve(): no-arg (defaults: localhost on a free port, auto token)
-	// and single-address overloads; both accept token/base_path named params.
+	// and single-address overloads; both accept the v0.2 named params below.
+	std::initializer_list<std::pair<const char *, LogicalType>> serve_params = {
+	    {"token", LogicalType::VARCHAR},    {"read_only", LogicalType::BOOLEAN}, {"base_path", LogicalType::VARCHAR},
+	    {"database", LogicalType::VARCHAR}, {"auth", LogicalType::VARCHAR},      {"jwt_secret", LogicalType::VARCHAR},
+	    {"streaming", LogicalType::BOOLEAN}};
 	TableFunction serve0("odata_serve", {}, ServeExecute, ServeBind, CommonInit);
-	AddNamedParameters(
-	    serve0,
-	    {{"token", LogicalType::VARCHAR}, {"read_only", LogicalType::BOOLEAN}, {"base_path", LogicalType::VARCHAR}});
+	AddNamedParameters(serve0, serve_params);
 	TableFunction serve1("odata_serve", {LogicalType::VARCHAR}, ServeExecute, ServeBind, CommonInit);
-	AddNamedParameters(
-	    serve1,
-	    {{"token", LogicalType::VARCHAR}, {"read_only", LogicalType::BOOLEAN}, {"base_path", LogicalType::VARCHAR}});
+	AddNamedParameters(serve1, serve_params);
 	TableFunctionSet serve_set("odata_serve");
 	serve_set.AddFunction(serve0);
 	serve_set.AddFunction(serve1);
 	loader.RegisterFunction(serve_set);
+
+	std::initializer_list<std::pair<const char *, LogicalType>> proxy_params = {
+	    {"token", LogicalType::VARCHAR},     {"read_only", LogicalType::BOOLEAN},
+	    {"base_path", LogicalType::VARCHAR}, {"database", LogicalType::VARCHAR},
+	    {"auth", LogicalType::VARCHAR},      {"jwt_secret", LogicalType::VARCHAR},
+	    {"streaming", LogicalType::BOOLEAN}, {"remote_token", LogicalType::VARCHAR}};
+	TableFunction proxy1("odata_proxy", {LogicalType::VARCHAR}, ProxyExecute, ProxyBind, CommonInit);
+	AddNamedParameters(proxy1, proxy_params);
+	TableFunction proxy2("odata_proxy", {LogicalType::VARCHAR, LogicalType::VARCHAR}, ProxyExecute, ProxyBind,
+	                     CommonInit);
+	AddNamedParameters(proxy2, proxy_params);
+	TableFunction proxy3("odata_proxy", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
+	                     ProxyExecute, ProxyBind, CommonInit);
+	AddNamedParameters(proxy3, proxy_params);
+	TableFunctionSet proxy_set("odata_proxy");
+	proxy_set.AddFunction(proxy1);
+	proxy_set.AddFunction(proxy2);
+	proxy_set.AddFunction(proxy3);
+	loader.RegisterFunction(proxy_set);
 
 	TableFunction stop("odata_stop", {}, ActionExecute, StopBind, CommonInit);
 	loader.RegisterFunction(stop);
@@ -613,6 +843,48 @@ void LoadInternal(ExtensionLoader &loader) {
 
 	TableFunction status("odata_status", {}, StatusExecute, StatusBind, StatusInit);
 	loader.RegisterFunction(status);
+
+	TableFunction grant(
+	    "odata_grant", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, PolicyExecute,
+	    [](ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &types,
+	       vector<ODataColumnName> &names) { return PolicyBind(context, ODataPolicyKind::GRANT, input, types, names); },
+	    PolicyInit);
+	loader.RegisterFunction(grant);
+
+	TableFunction revoke(
+	    "odata_revoke", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, PolicyExecute,
+	    [](ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &types,
+	       vector<ODataColumnName> &names) {
+		    return PolicyBind(context, ODataPolicyKind::REVOKE, input, types, names);
+	    },
+	    PolicyInit);
+	loader.RegisterFunction(revoke);
+
+	TableFunction credential(
+	    "odata_credential", {LogicalType::VARCHAR, LogicalType::VARCHAR}, PolicyExecute,
+	    [](ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &types,
+	       vector<ODataColumnName> &names) {
+		    return PolicyBind(context, ODataPolicyKind::CREDENTIAL, input, types, names);
+	    },
+	    PolicyInit);
+	AddNamedParameters(credential, {{"tenant", LogicalType::VARCHAR}});
+	loader.RegisterFunction(credential);
+
+	TableFunction credential3(
+	    "odata_credential", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, PolicyExecute,
+	    [](ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &types,
+	       vector<ODataColumnName> &names) {
+		    return PolicyBind(context, ODataPolicyKind::CREDENTIAL, input, types, names);
+	    },
+	    PolicyInit);
+	loader.RegisterFunction(credential3);
+
+	TableFunction rls(
+	    "odata_rls", {LogicalType::VARCHAR, LogicalType::VARCHAR}, PolicyExecute,
+	    [](ClientContext &context, TableFunctionBindInput &input, vector<LogicalType> &types,
+	       vector<ODataColumnName> &names) { return PolicyBind(context, ODataPolicyKind::RLS, input, types, names); },
+	    PolicyInit);
+	loader.RegisterFunction(rls);
 
 	loader.RegisterFunction(ScalarFunction("__internal_odata_compile_filter", {LogicalType::VARCHAR},
 	                                       LogicalType::VARCHAR, InternalCompileFilter));

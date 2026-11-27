@@ -48,12 +48,19 @@ std::string HttpResponse::ToWire(const std::string &http_version) const {
 	for (auto &kv : headers) {
 		wire += kv.first + ": " + kv.second + "\r\n";
 	}
-	if (status != 204 && headers.count("Content-Length") == 0 && headers.count("Transfer-Encoding") == 0) {
+	bool streaming = static_cast<bool>(stream);
+	if (streaming) {
+		wire += "Transfer-Encoding: chunked\r\n";
+	} else if (status != 204 && headers.count("Content-Length") == 0 && headers.count("Transfer-Encoding") == 0) {
 		wire += "Content-Length: " + std::to_string(body.size()) + "\r\n";
 	}
-	wire += "Connection: close\r\n";
+	// A streamed response always closes after the terminating chunk; buffered
+	// responses honor keep-alive when the client asked for it.
+	wire += std::string("Connection: ") + (keep_alive && !streaming ? "keep-alive" : "close") + "\r\n";
 	wire += "\r\n";
-	wire += body;
+	if (!streaming) {
+		wire += body;
+	}
 	return wire;
 }
 

@@ -6,6 +6,7 @@
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/main/query_result.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace duckdb_odata {
@@ -63,6 +64,41 @@ std::string Base64Encode(const char *data, size_t len) {
 	return out;
 }
 
+// DuckDB renders timestamps with a space ("2026-01-02 03:04:05"). OData/ISO8601
+// requires a `T` separator and an explicit zone. Naive timestamps are treated
+// as UTC (documented assumption); TIMESTAMP_TZ keeps its real offset.
+std::string Iso8601DateTime(const std::string &raw) {
+	std::string value = raw;
+	auto space = value.find(' ');
+	if (space != std::string::npos) {
+		value[space] = 'T';
+	}
+	auto time_start = value.find('T');
+	if (time_start == std::string::npos) {
+		return value + "Z";
+	}
+	// Find an offset starting after the time-of-day portion. Ignore '-' that
+	// belongs to a (BC) date prefix by requiring a ':' earlier in the string.
+	auto offset = value.find_first_of("+-", time_start + 1);
+	if (offset != std::string::npos) {
+		auto tail = value.substr(offset + 1);
+		if (tail.size() == 2 && std::all_of(tail.begin(), tail.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+			value += ":00";
+		}
+		return value;
+	}
+	return value + "Z";
+}
+
+bool IsSkipped(const std::string &column, const std::vector<std::string> &skip_columns) {
+	for (auto &skipped : skip_columns) {
+		if (ToLower(column) == ToLower(skipped)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 } // namespace
 
 std::string ValueToJson(const Value &value) {
@@ -88,15 +124,19 @@ std::string ValueToJson(const Value &value) {
 	case duckdb::LogicalTypeId::UHUGEINT:
 	case duckdb::LogicalTypeId::DECIMAL:
 		return value.ToString();
-	case duckdb::LogicalTypeId::VARCHAR:
-	case duckdb::LogicalTypeId::UUID:
 	case duckdb::LogicalTypeId::DATE:
 	case duckdb::LogicalTypeId::TIME:
+	case duckdb::LogicalTypeId::TIME_TZ:
+		return "\"" + JsonEscape(value.ToString()) + "\"";
 	case duckdb::LogicalTypeId::TIMESTAMP:
 	case duckdb::LogicalTypeId::TIMESTAMP_SEC:
 	case duckdb::LogicalTypeId::TIMESTAMP_MS:
 	case duckdb::LogicalTypeId::TIMESTAMP_NS:
 	case duckdb::LogicalTypeId::TIMESTAMP_TZ:
+	case duckdb::LogicalTypeId::TIMESTAMP_TZ_NS:
+		return "\"" + JsonEscape(Iso8601DateTime(value.ToString())) + "\"";
+	case duckdb::LogicalTypeId::VARCHAR:
+	case duckdb::LogicalTypeId::UUID:
 		return "\"" + JsonEscape(value.ToString()) + "\"";
 	case duckdb::LogicalTypeId::BLOB: {
 		auto blob = value.GetValue<std::string>();
@@ -108,7 +148,45 @@ std::string ValueToJson(const Value &value) {
 	}
 }
 
-std::string SerializeRows(duckdb::QueryResult &result, uint64_t &rows_out) {
+duckdb::idx_t FindColumnIndex(duckdb::QueryResult &result, const std::string &name) {
+	for (duckdb::idx_t c = 0; c < result.ColumnCount(); c++) {
+		if (ToLower(static_cast<const std::string &>(result.ColumnName(c))) == ToLower(name)) {
+			return c;
+		}
+	}
+	return result.ColumnCount();
+}
+
+std::string SerializeChunkRows(duckdb::DataChunk &chunk, duckdb::QueryResult &result, uint64_t &rows_out,
+                               const std::vector<std::string> &skip_columns) {
+	std::string body;
+	auto n = chunk.size();
+	for (duckdb::idx_t r = 0; r < n; r++) {
+		if (rows_out > 0) {
+			body += ",";
+		}
+		body += "{";
+		bool first_column = true;
+		for (duckdb::idx_t c = 0; c < chunk.ColumnCount(); c++) {
+			auto &name = static_cast<const std::string &>(result.ColumnName(c));
+			if (IsSkipped(name, skip_columns)) {
+				continue;
+			}
+			if (!first_column) {
+				body += ",";
+			}
+			first_column = false;
+			body += "\"" + JsonEscape(name) + "\":";
+			body += ValueToJson(chunk.GetValue(c, r));
+		}
+		body += "}";
+		rows_out++;
+	}
+	return body;
+}
+
+std::string SerializeRows(duckdb::QueryResult &result, uint64_t &rows_out,
+                          const std::vector<std::string> &skip_columns) {
 	std::string body;
 	rows_out = 0;
 	while (true) {
@@ -116,40 +194,30 @@ std::string SerializeRows(duckdb::QueryResult &result, uint64_t &rows_out) {
 		if (!chunk) {
 			break;
 		}
-		idx_t n = chunk->size();
-		for (idx_t r = 0; r < n; r++) {
-			if (rows_out > 0) {
-				body += ",";
-			}
-			body += "{";
-			for (idx_t c = 0; c < chunk->ColumnCount(); c++) {
-				if (c > 0) {
-					body += ",";
-				}
-				body += "\"" + JsonEscape(static_cast<const std::string &>(result.ColumnName(c))) + "\":";
-				Value v = chunk->GetValue(c, r);
-				body += ValueToJson(v);
-			}
-			body += "}";
-			rows_out++;
-		}
+		body += SerializeChunkRows(*chunk, result, rows_out, skip_columns);
 	}
 	return body;
 }
 
-bool SerializeFirstRowMembers(duckdb::QueryResult &result, std::string &out) {
+bool SerializeFirstRowMembers(duckdb::QueryResult &result, std::string &out,
+                              const std::vector<std::string> &skip_columns) {
 	auto chunk = result.Fetch();
 	if (!chunk || chunk->size() == 0) {
 		return false;
 	}
-	idx_t r = 0;
-	for (idx_t c = 0; c < chunk->ColumnCount(); c++) {
-		if (c > 0) {
+	duckdb::idx_t r = 0;
+	bool first = true;
+	for (duckdb::idx_t c = 0; c < chunk->ColumnCount(); c++) {
+		auto &name = static_cast<const std::string &>(result.ColumnName(c));
+		if (IsSkipped(name, skip_columns)) {
+			continue;
+		}
+		if (!first) {
 			out += ",";
 		}
-		out += "\"" + JsonEscape(static_cast<const std::string &>(result.ColumnName(c))) + "\":";
-		Value v = chunk->GetValue(c, r);
-		out += ValueToJson(v);
+		first = false;
+		out += "\"" + JsonEscape(name) + "\":";
+		out += ValueToJson(chunk->GetValue(c, r));
 	}
 	return true;
 }

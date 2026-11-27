@@ -1,0 +1,80 @@
+# name: test/sql/v02.test
+# description: v0.2 policy, lifecycle and gateway SQL procedures
+# group: [sql]
+
+require odata
+
+statement ok
+CREATE TABLE orders (id BIGINT, tenant VARCHAR, secret VARCHAR)
+
+statement ok
+CALL odata_expose('orders', columns := ['id', 'tenant'])
+
+statement ok
+CALL odata_grant('alice', 'orders', 'SELECT')
+
+statement ok
+CALL odata_grant('*', 'orders', 'select')
+
+statement error
+CALL odata_grant('alice', 'orders', 'DROP')
+----
+unsupported OData privilege
+
+statement ok
+CALL odata_revoke('alice', 'orders', 'SELECT')
+
+statement ok
+CALL odata_credential('alice', 'pw-a', 'tenant-A')
+
+statement ok
+CALL odata_credential('bob', 'pw-b', tenant := 'tenant-B')
+
+statement ok
+CALL odata_rls('orders', 'tenant')
+
+statement ok
+CALL odata_rls('orders', 'tenant')
+
+statement error
+CALL odata_rls('orders')
+----
+
+statement ok
+SET odata_streaming = false
+
+statement ok
+SET odata_streaming = true
+
+# database := selects the catalog used by every request connection
+statement ok
+ATTACH ':memory:' AS db2
+
+statement ok
+CREATE TABLE db2.main.remote_table (id BIGINT)
+
+statement ok
+CALL odata_expose('db2.main.remote_table')
+
+query I
+SELECT count(*) FROM odata_serve('http://127.0.0.1:0', token := '', database := 'db2', auth := 'bearer', streaming := false)
+----
+1
+
+query I
+SELECT running FROM odata_status()
+----
+true
+
+statement ok
+CALL odata_stop()
+
+# Gateway registration: no Quack server is contacted until a data query runs.
+query III
+SELECT starts_with(listen_uri, 'odata:127.0.0.1'), starts_with(listen_url, 'http://127.0.0.1:'), auth_token = ''
+FROM odata_proxy('quack://127.0.0.1:19999', '/odata', 'http://127.0.0.1:0', token := '')
+----
+true	true	true
+
+statement ok
+CALL odata_stop()

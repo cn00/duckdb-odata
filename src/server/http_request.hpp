@@ -15,7 +15,8 @@ namespace duckdb_odata {
 
 struct HttpRequest {
 	std::string method; // GET, POST, PATCH, DELETE; method policy enforced by router
-	std::string path;   // URL-decoded path, no query string
+	std::string http_version = "HTTP/1.1";
+	std::string path; // URL-decoded path, no query string
 	std::string raw_query;
 	std::string body;
 	// decoded query pairs

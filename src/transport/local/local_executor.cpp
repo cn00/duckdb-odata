@@ -1,6 +1,7 @@
-#include "execution/query_executor.hpp"
+#include "transport/local/local_executor.hpp"
 
 #include "duckdb.hpp"
+#include "duckdb/common/vector.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/query_result.hpp"
 
@@ -13,7 +14,16 @@ namespace duckdb_odata {
 
 std::unique_ptr<duckdb::QueryResult> LocalDuckDBExecutor::Execute(duckdb::Connection &con,
                                                                   const CompiledQuery &query) const {
-	return con.Query(query.sql);
+	if (query.parameters.empty()) {
+		return con.Query(query.sql);
+	}
+	// Prepared statement: literal values are bound, never string-concatenated.
+	duckdb::vector<duckdb::Value> values(query.parameters.begin(), query.parameters.end());
+	auto result = con.Submit(query.sql, values);
+	if (result && !result->HasError()) {
+		result->Materialize();
+	}
+	return result;
 }
 
 std::unique_ptr<duckdb::QueryResult> LocalDuckDBExecutor::Execute(duckdb::Connection &con, const CompiledQuery &query,

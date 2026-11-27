@@ -32,8 +32,9 @@ bool IsStringDuckType(const std::string &type) {
 	       base == "uuid" || base == "blob";
 }
 
-// Render a key literal against the DuckDB type of the key column.
-std::string KeyLiteralSql(const EdmProperty &prop, const std::string &raw_value) {
+// Render a key value as a bound parameter against the DuckDB key column type.
+std::string KeyLiteralSql(const EdmProperty &prop, const std::string &raw_value,
+                          std::vector<duckdb::Value> &parameters) {
 	// strip surrounding quotes if the caller passed a quoted representation
 	std::string value = raw_value;
 	if (value.size() >= 2 && value.front() == '\'' && value.back() == '\'') {
@@ -47,11 +48,12 @@ std::string KeyLiteralSql(const EdmProperty &prop, const std::string &raw_value)
 		}
 		value = std::move(decoded);
 	}
+	parameters.emplace_back(value);
 	if (prop.edm_type == EdmType::STRING || prop.edm_type == EdmType::GUID || prop.edm_type == EdmType::BINARY) {
-		return QuoteStringLiteral(value);
+		return "?";
 	}
-	// numeric/temporal key: cast string form
-	return "CAST(" + QuoteStringLiteral(value) + " AS " + prop.duckdb_type + ")";
+	// numeric/temporal key: cast the bound string to the catalog-provided type
+	return "CAST(? AS " + prop.duckdb_type + ")";
 }
 
 } // namespace
@@ -92,19 +94,62 @@ std::string SqlCompiler::CompileSelectList(const ODataQuery &query, const EdmEnt
 	return sql;
 }
 
-std::string SqlCompiler::CompileFilterText(const ODataQuery &query, const EdmEntity &entity) const {
+std::string SqlCompiler::CompileFilterText(const ODataQuery &query, const EdmEntity &entity,
+                                           std::vector<duckdb::Value> &parameters) const {
 	if (!query.filter) {
 		return "";
 	}
 	ExpressionCompiler compiler(entity);
+	compiler.SetParameters(parameters);
 	return compiler.Compile(*query.filter);
 }
 
-CompiledQuery SqlCompiler::CompileCollection(const ODataQuery &query, const EdmEntity &entity, int64_t max_top) const {
+// Combine the user filter with the authorization-derived row predicate. Both
+// sides have already been validated/typed; nothing is taken from the URL here.
+std::string CompileWhere(const std::string &filter, const std::string &row_filter) {
+	if (filter.empty()) {
+		return row_filter;
+	}
+	if (row_filter.empty()) {
+		return filter;
+	}
+	return "(" + filter + ") AND (" + row_filter + ")";
+}
+
+// Pick a synthetic name that cannot collide with a real property or $select.
+std::string ChooseCountColumn(const ODataQuery &query, const EdmEntity &entity) {
+	for (int suffix = 0;; suffix++) {
+		auto name = std::string("__odata_count") + (suffix == 0 ? "" : "_" + std::to_string(suffix));
+		bool used = false;
+		for (auto &prop : entity.properties) {
+			if (ToLower(prop.name) == ToLower(name)) {
+				used = true;
+				break;
+			}
+		}
+		for (auto &selected : query.select) {
+			if (ToLower(selected) == ToLower(name)) {
+				used = true;
+				break;
+			}
+		}
+		if (!used) {
+			return name;
+		}
+	}
+}
+
+CompiledQuery SqlCompiler::CompileCollection(const ODataQuery &query, const EdmEntity &entity, int64_t max_top,
+                                             const std::string &row_filter) const {
+	CompiledQuery result;
 	std::string select_list = CompileSelectList(query, entity);
+	if (query.count) {
+		result.count_column = ChooseCountColumn(query, entity);
+		select_list += ", COUNT(*) OVER () AS " + QuoteIdentifier(result.count_column);
+	}
 
 	std::string sql = "SELECT " + select_list + " FROM " + QuotedTable(entity);
-	std::string where = CompileFilterText(query, entity);
+	std::string where = CompileWhere(CompileFilterText(query, entity, result.parameters), row_filter);
 	if (!where.empty()) {
 		sql += " WHERE " + where;
 	}
@@ -148,25 +193,26 @@ CompiledQuery SqlCompiler::CompileCollection(const ODataQuery &query, const EdmE
 		sql += " OFFSET " + std::to_string(query.skip);
 	}
 
-	CompiledQuery result;
 	result.sql = sql;
 	return result;
 }
 
-CompiledQuery SqlCompiler::CompileCount(const ODataQuery &query, const EdmEntity &entity) const {
+CompiledQuery SqlCompiler::CompileCount(const ODataQuery &query, const EdmEntity &entity,
+                                        const std::string &row_filter) const {
+	CompiledQuery result;
 	std::string sql = "SELECT COUNT(*) AS __odata_count FROM " + QuotedTable(entity);
-	std::string where = CompileFilterText(query, entity);
+	std::string where = CompileWhere(CompileFilterText(query, entity, result.parameters), row_filter);
 	if (!where.empty()) {
 		sql += " WHERE " + where;
 	}
-	CompiledQuery result;
 	result.sql = sql;
 	result.is_count = true;
 	return result;
 }
 
 CompiledQuery SqlCompiler::CompileByKey(const ODataQuery &query, const EdmEntity &entity,
-                                        const std::vector<std::string> &key_values) const {
+                                        const std::vector<std::string> &key_values,
+                                        const std::string &row_filter) const {
 	std::vector<const EdmProperty *> keys;
 	for (auto &prop : entity.properties) {
 		if (prop.is_key) {
@@ -180,6 +226,7 @@ CompiledQuery SqlCompiler::CompileByKey(const ODataQuery &query, const EdmEntity
 		throw ODataParseException("key lookup expects " + std::to_string(keys.size()) + " key value(s), got " +
 		                          std::to_string(key_values.size()));
 	}
+	CompiledQuery result;
 	std::string select_list = CompileSelectList(query, entity);
 	std::string sql = "SELECT " + select_list + " FROM " + QuotedTable(entity) + " WHERE ";
 	std::string where;
@@ -187,12 +234,11 @@ CompiledQuery SqlCompiler::CompileByKey(const ODataQuery &query, const EdmEntity
 		if (i > 0) {
 			where += " AND ";
 		}
-		where += QuoteIdentifier(keys[i]->name) + " = " + KeyLiteralSql(*keys[i], key_values[i]);
+		where += QuoteIdentifier(keys[i]->name) + " = " + KeyLiteralSql(*keys[i], key_values[i], result.parameters);
 	}
-	sql += where;
+	sql += CompileWhere(where, row_filter);
 	// OData: key lookup returns at most one entity
 	sql += " LIMIT 1";
-	CompiledQuery result;
 	result.sql = sql;
 	return result;
 }

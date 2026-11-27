@@ -20,6 +20,7 @@ bool ParseHttpRequest(const std::string &head, HttpRequest &request) {
 	    (version != "HTTP/1.1" && version != "HTTP/1.0")) {
 		return false;
 	}
+	request.http_version = version;
 	// parse target: /path?query
 	auto qmark = target.find('?');
 	if (qmark == std::string::npos) {

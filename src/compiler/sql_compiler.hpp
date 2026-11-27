@@ -11,6 +11,8 @@
 #include "metadata/edm_model.hpp"
 #include "parser/ast.hpp"
 
+#include "duckdb/common/types/value.hpp"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -19,6 +21,11 @@ namespace duckdb_odata {
 
 struct CompiledQuery {
 	std::string sql;
+	// Non-empty when the SELECT list contains a window COUNT for $count.
+	// The serializer removes this synthetic column from the JSON payload.
+	std::string count_column;
+	// Literal values from $filter/$key, bound as prepared-statement parameters.
+	std::vector<duckdb::Value> parameters;
 	bool is_count = false;
 };
 
@@ -26,16 +33,21 @@ class SqlCompiler {
 public:
 	// Compile a collection query (SELECT with optional WHERE/ORDER BY/LIMIT).
 	// max_top: server-side cap for $top; -1 disables the cap.
-	CompiledQuery CompileCollection(const ODataQuery &query, const EdmEntity &entity, int64_t max_top) const;
-	// Compile a COUNT(*) query honoring only the filter.
-	CompiledQuery CompileCount(const ODataQuery &query, const EdmEntity &entity) const;
+	// row_filter: an authorization-derived predicate (e.g. tenant isolation);
+	// it is combined with $filter and validated identifiers before emission.
+	CompiledQuery CompileCollection(const ODataQuery &query, const EdmEntity &entity, int64_t max_top,
+	                                const std::string &row_filter = "") const;
+	// Compile a COUNT(*) query honoring only the filter and row policy.
+	CompiledQuery CompileCount(const ODataQuery &query, const EdmEntity &entity,
+	                           const std::string &row_filter = "") const;
 	// Compile a single-entity lookup by key value(s).
 	CompiledQuery CompileByKey(const ODataQuery &query, const EdmEntity &entity,
-	                           const std::vector<std::string> &key_values) const;
+	                           const std::vector<std::string> &key_values, const std::string &row_filter = "") const;
 
 private:
 	std::string CompileSelectList(const ODataQuery &query, const EdmEntity &entity) const;
-	std::string CompileFilterText(const ODataQuery &query, const EdmEntity &entity) const;
+	std::string CompileFilterText(const ODataQuery &query, const EdmEntity &entity,
+	                              std::vector<duckdb::Value> &parameters) const;
 };
 
 } // namespace duckdb_odata
