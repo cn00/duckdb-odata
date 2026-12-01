@@ -197,7 +197,7 @@ jobs:
   # only stable releases
   lambda-container:
     name: Publish Lambda image to GHCR (${{ github.ref_name }})
-    # if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: duckdb-stable-build
     runs-on: ubuntu-latest
     permissions:
