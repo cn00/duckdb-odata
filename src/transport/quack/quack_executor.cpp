@@ -1,5 +1,6 @@
 #include "transport/quack/quack_executor.hpp"
 
+#include "common/duckdb_compat.hpp"
 #include "common/string_util.hpp"
 
 #include "duckdb.hpp"
@@ -70,7 +71,7 @@ bool QuackExecutor::EnsureAttached(duckdb::Connection &con, std::string &error) 
 std::unique_ptr<duckdb::QueryResult> QuackExecutor::Execute(duckdb::Connection &con, const CompiledQuery &query) const {
 	std::string error;
 	if (!EnsureAttached(con, error)) {
-		return std::make_unique<duckdb::QueryResult>(duckdb::ErrorData("quack remote execution failed: " + error));
+		return ErrorResult("quack remote execution failed: " + error);
 	}
 	// Only the compiled SQL crosses the wire; OData semantics stay local.
 	auto remote_sql = RenderParameters(query.sql, query.parameters);

@@ -1,5 +1,6 @@
 #include "execution/result_serializer.hpp"
 
+#include "common/duckdb_compat.hpp"
 #include "common/string_util.hpp"
 
 #include "duckdb.hpp"
@@ -186,7 +187,9 @@ std::string ValueToJson(const Value &value) {
 	case duckdb::LogicalTypeId::TIMESTAMP_MS:
 	case duckdb::LogicalTypeId::TIMESTAMP_NS:
 	case duckdb::LogicalTypeId::TIMESTAMP_TZ:
+#ifdef ODATA_DUCKDB_NEW_TYPES
 	case duckdb::LogicalTypeId::TIMESTAMP_TZ_NS:
+#endif
 		return "\"" + JsonEscape(Iso8601DateTime(value.ToString())) + "\"";
 	case duckdb::LogicalTypeId::VARCHAR:
 	case duckdb::LogicalTypeId::UUID:
@@ -208,17 +211,14 @@ std::string ValueToJson(const Value &value) {
 		}
 		return out + "]";
 	}
-	case duckdb::LogicalTypeId::STRUCT:
-	case duckdb::LogicalTypeId::TUPLE: {
+	case duckdb::LogicalTypeId::STRUCT: {
 		auto &children = duckdb::StructValue::GetChildren(value);
 		std::string out = "{";
 		for (size_t i = 0; i < children.size(); i++) {
 			if (i > 0) {
 				out += ",";
 			}
-			auto &name = duckdb::StructType::IsUnnamed(value.type())
-			                 ? duckdb::TupleType::GetChildName(i)
-			                 : static_cast<const std::string &>(duckdb::StructType::GetChildName(value.type(), i));
+			const auto &name = static_cast<const std::string &>(duckdb::StructType::GetChildName(value.type(), i));
 			out += "\"" + JsonEscape(name) + "\":" + ValueToJson(children[i]);
 		}
 		return out + "}";
