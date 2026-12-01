@@ -27,7 +27,26 @@ enum class EdmType {
 	DATETIME_OFFSET, // Edm.DateTimeOffset
 	GUID,            // Edm.Guid
 	BINARY,          // Edm.Binary
+	LIST,            // DuckDB LIST
+	ARRAY,           // DuckDB ARRAY
+	STRUCT,          // DuckDB STRUCT
+	MAP,             // DuckDB MAP
+	UNION,           // DuckDB UNION
+	JSON,            // DuckDB JSON (VARCHAR alias)
+	INTERVAL,        // DuckDB INTERVAL (Edm.Duration)
+	GEOMETRY,        // DuckDB GEOMETRY (WKB string fallback)
 	UNSUPPORTED
+};
+
+// v0.3 relationship metadata (design doc section 15 / Milestone 7).
+enum class NavigationCardinality { MANY_TO_ONE, ONE_TO_MANY };
+
+struct EdmNavigationProperty {
+	std::string name;                      // navigation property name, e.g. "customer"
+	std::string target;                    // public entity-set name of the target entity
+	std::vector<std::string> from_columns; // columns on this entity
+	std::vector<std::string> to_columns;   // matching columns on the target
+	NavigationCardinality cardinality = NavigationCardinality::MANY_TO_ONE;
 };
 
 struct EdmProperty {
@@ -50,6 +69,7 @@ struct EdmEntity {
 	std::string schema;
 	std::string table;
 	std::vector<EdmProperty> properties;
+	std::vector<EdmNavigationProperty> navigations;
 	bool has_key = false;
 };
 
@@ -67,6 +87,13 @@ const char *EdmTypeName(EdmType type);
 
 // Is the given type a "supported scalar" for v0.1 projection/serialization?
 bool IsSupportedEdmType(EdmType type);
+
+// v0.3: complex types are serializable but have no dedicated OData primitive.
+bool IsComplexEdmType(EdmType type);
+
+// Parse "many-to-one" / "one-to-many" (case-insensitive). Throws
+// ODataParseException for other values.
+NavigationCardinality ParseNavigationCardinality(const std::string &text);
 
 // Render an EDMX (CSDL XML) document for the model (design doc section 13).
 std::string GenerateEdmx(const EdmModel &model);

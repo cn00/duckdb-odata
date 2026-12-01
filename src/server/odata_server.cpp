@@ -196,8 +196,10 @@ Route ParseRoute(const std::string &base_path, const std::string &full_path) {
 			return route;
 		}
 		std::string key_part = remaining.substr(i + 1, close - i - 1);
-		if (!key_part.empty()) {
-			route.keys.push_back(Trim(key_part));
+		for (auto &part : SplitTopLevel(key_part, ',')) {
+			if (!part.empty()) {
+				route.keys.push_back(part);
+			}
 		}
 		route.rest = remaining.substr(close + 1);
 		route.invalid_key = key_part.empty() || !route.rest.empty();
@@ -215,7 +217,7 @@ Route ParseRoute(const std::string &base_path, const std::string &full_path) {
 
 bool IsSystemOption(const std::string &name) {
 	return name == "$select" || name == "$filter" || name == "$orderby" || name == "$top" || name == "$skip" ||
-	       name == "$count" || name == "$format" || name == "$skiptoken";
+	       name == "$count" || name == "$format" || name == "$skiptoken" || name == "$expand";
 }
 
 bool FilterWithinDepth(const std::string &filter, int64_t max_depth) {
@@ -262,7 +264,77 @@ EdmEntity ApplyColumnPolicy(EdmEntity entity, const EntityBinding &binding) {
 	return entity;
 }
 
-std::string NextLink(const std::string &path, const std::string &raw_query, int64_t next_skip) {
+// Normalize composite keys: both `(1,'A')` and `(id=1,tenant='A')` are accepted.
+std::vector<std::string> NormalizeKeyValue(const EdmEntity &entity, const std::vector<std::string> &raw) {
+	std::vector<const EdmProperty *> keys;
+	for (auto &prop : entity.properties) {
+		if (prop.is_key) {
+			keys.push_back(&prop);
+		}
+	}
+	if (keys.empty()) {
+		throw ODataParseException("entity '" + entity.name + "' has no key configured");
+	}
+	bool named = false;
+	for (auto &part : raw) {
+		if (part.find('=') != std::string::npos) {
+			named = true;
+			break;
+		}
+	}
+	if (!named) {
+		if (raw.size() != keys.size()) {
+			throw ODataParseException("key lookup expects " + std::to_string(keys.size()) + " key value(s), got " +
+			                          std::to_string(raw.size()));
+		}
+		return raw;
+	}
+	std::vector<std::string> values(keys.size());
+	std::vector<bool> filled(keys.size(), false);
+	for (auto &part : raw) {
+		auto eq = part.find('=');
+		if (eq == std::string::npos) {
+			throw ODataParseException("mixed named and positional composite keys are not allowed");
+		}
+		auto name = Trim(part.substr(0, eq));
+		bool found = false;
+		for (size_t i = 0; i < keys.size(); i++) {
+			if (ToLower(keys[i]->name) == ToLower(name)) {
+				values[i] = Trim(part.substr(eq + 1));
+				filled[i] = true;
+				found = true;
+				break;
+			}
+		}
+		if (!found) {
+			throw ODataParseException("'" + name + "' is not a key of entity '" + entity.name + "'");
+		}
+	}
+	for (size_t i = 0; i < filled.size(); i++) {
+		if (!filled[i]) {
+			throw ODataParseException("missing key value for '" + keys[i]->name + "'");
+		}
+	}
+	return values;
+}
+
+// Remember the ordering-key values of the last emitted row so the next page
+// can continue after it without relying on a numeric OFFSET.
+void TrackCursor(duckdb::QueryResult &result, duckdb::DataChunk &chunk, const std::vector<std::string> &columns,
+                 std::vector<std::string> &values) {
+	if (columns.empty() || chunk.size() == 0) {
+		return;
+	}
+	auto row = chunk.size() - 1;
+	values.clear();
+	for (auto &name : columns) {
+		auto index = FindColumnIndex(result, name);
+		values.push_back(index < chunk.ColumnCount() ? chunk.GetValue(index, row).ToString() : "");
+	}
+}
+
+std::string NextLink(const std::string &path, const std::string &raw_query, int64_t next_skip,
+                     const std::string &token) {
 	std::string query;
 	for (auto &pair : ParseQueryString(raw_query)) {
 		auto name = ToLower(pair.first);
@@ -272,10 +344,13 @@ std::string NextLink(const std::string &path, const std::string &raw_query, int6
 		if (!query.empty()) {
 			query += "&";
 		}
-		query += pair.first + "=" + pair.second;
+		query += UrlEncode(pair.first) + "=" + UrlEncode(pair.second);
 	}
 	if (!query.empty()) {
 		query += "&";
+	}
+	if (!token.empty()) {
+		return path + "?" + query + "$skiptoken=" + token;
 	}
 	return path + "?" + query + "$skip=" + std::to_string(next_skip);
 }
@@ -295,6 +370,7 @@ struct RequestConfig {
 	bool streaming = true;
 	int64_t max_top = 10000;
 	int64_t max_filter_depth = 64;
+	int64_t max_expand_depth = 1;
 	int64_t max_response_bytes = 104857600;
 	int64_t query_timeout_ms = 0;
 	int64_t page_size = 0;
@@ -316,6 +392,7 @@ RequestConfig SnapshotConfig(ODataServerState &state) {
 	cfg.streaming = state.streaming;
 	cfg.max_top = state.max_top;
 	cfg.max_filter_depth = state.max_filter_depth;
+	cfg.max_expand_depth = state.max_expand_depth;
 	cfg.max_response_bytes = state.max_response_bytes;
 	cfg.query_timeout_ms = state.query_timeout_ms;
 	cfg.page_size = state.page_size;
@@ -360,7 +437,7 @@ std::string PrivilegeForMethod(const std::string &method) {
 // produced by authentication. Column names are checked against the exposed
 // entity model before being quoted into SQL.
 bool BuildRowFilter(const RequestConfig &cfg, const AuthIdentity &identity, const EdmEntity &entity,
-                    std::string &predicate, std::string &error) {
+                    std::string &predicate, std::string &error, const std::string &qualifier = "") {
 	for (auto &policy : cfg.row_policies) {
 		if (ToLower(policy.entity) != ToLower(entity.name)) {
 			continue;
@@ -384,7 +461,7 @@ bool BuildRowFilter(const RequestConfig &cfg, const AuthIdentity &identity, cons
 		if (!predicate.empty()) {
 			predicate += " AND ";
 		}
-		predicate += QuoteIdentifier(policy.column) + " = " + QuoteStringLiteral(identity.tenant);
+		predicate += qualifier + QuoteIdentifier(policy.column) + " = " + QuoteStringLiteral(identity.tenant);
 	}
 	return true;
 }
@@ -446,6 +523,7 @@ bool StartODataServer(ODataServerState &state, const ODataServeConfig &config, s
 	state.remote = config.remote;
 	state.max_top = config.max_top;
 	state.max_filter_depth = config.max_filter_depth;
+	state.max_expand_depth = config.max_expand_depth;
 	state.max_response_bytes = config.max_response_bytes;
 	state.query_timeout_ms = config.query_timeout_ms;
 	state.page_size = config.page_size;
@@ -589,8 +667,36 @@ HttpResponse HandleODataRequest(ODataServerState &state, const HttpRequest &requ
 	}
 	try {
 		for (auto &kv : request.query) {
+			if (kv.first == "$expand") {
+				query.expand = ParseExpand(kv.second, cfg.max_expand_depth);
+			}
+		}
+		for (auto &kv : request.query) {
 			if (kv.first == "$select") {
-				query.select = ParseSelect(kv.second);
+				for (auto &item : ParseSelect(kv.second)) {
+					auto slash = item.find('/');
+					if (slash == std::string::npos) {
+						query.select.push_back(item);
+						continue;
+					}
+					auto nav_name = Trim(item.substr(0, slash));
+					auto child = Trim(item.substr(slash + 1));
+					if (child.empty() || child.find('/') != std::string::npos) {
+						throw ODataParseException("nested $select exceeds odata_max_expand_depth");
+					}
+					ExpandItem *target = nullptr;
+					for (auto &existing : query.expand) {
+						if (ToLower(existing.name) == ToLower(nav_name)) {
+							target = &existing;
+							break;
+						}
+					}
+					if (!target) {
+						query.expand.push_back(ExpandItem {nav_name, {}});
+						target = &query.expand.back();
+					}
+					target->select.push_back(child);
+				}
 			} else if (kv.first == "$filter") {
 				filter_text = kv.second;
 				if (!FilterWithinDepth(filter_text, cfg.max_filter_depth)) {
@@ -606,7 +712,12 @@ HttpResponse HandleODataRequest(ODataServerState &state, const HttpRequest &requ
 			} else if (kv.first == "$count") {
 				query.count = ParseBooleanOption("count", kv.second);
 			} else if (kv.first == "$skiptoken") {
-				query.skip = ParseNonNegativeInt("skiptoken", kv.second);
+				query.skiptoken = kv.second;
+				query.cursor_values = DecodeCursor(kv.second);
+				if (query.cursor_values.empty()) {
+					throw ODataParseException("invalid $skiptoken");
+				}
+				query.skip = -1; // the token replaces numeric skip
 			}
 		}
 	} catch (const ODataParseException &e) {
@@ -614,15 +725,32 @@ HttpResponse HandleODataRequest(ODataServerState &state, const HttpRequest &requ
 	}
 
 	MetadataGenerator gen(con);
+	EdmModel model;
 	EdmEntity entity;
 	try {
-		entity = ApplyColumnPolicy(gen.BuildEntity(*found), *found);
+		for (auto &binding : cfg.bindings) {
+			try {
+				model.entities.push_back(ApplyColumnPolicy(gen.BuildEntity(binding), binding));
+			} catch (const ODataParseException &) {
+				// a stale binding must not break other entity sets
+			}
+		}
+		for (auto &candidate : model.entities) {
+			if (ToLower(candidate.name) == ToLower(found->name)) {
+				entity = candidate;
+				break;
+			}
+		}
+		if (entity.name.empty()) {
+			throw ODataParseException("entity set '" + found->name + "' could not be resolved");
+		}
 	} catch (const ODataParseException &e) {
 		return MakeError(404, "NotFound", e.what());
 	}
+	std::string qualifier = query.expand.empty() ? "" : QuoteIdentifier("__odata_src") + ".";
 	std::string row_filter;
 	std::string policy_error;
-	if (!BuildRowFilter(cfg, identity, entity, row_filter, policy_error)) {
+	if (!BuildRowFilter(cfg, identity, entity, row_filter, policy_error, qualifier)) {
 		if (policy_error.find("tenant identity") != std::string::npos) {
 			return MakeError(403, "Forbidden", policy_error);
 		}
@@ -638,13 +766,16 @@ HttpResponse HandleODataRequest(ODataServerState &state, const HttpRequest &requ
 		if (!entity.has_key) {
 			return MakeError(400, "EntityHasNoKey", "entity set '" + entity.name + "' has no key configured");
 		}
-		if (route.keys.size() != 1) {
-			return MakeError(400, "InvalidKey", "compound keys are not supported");
+		std::vector<std::string> key_values;
+		try {
+			key_values = NormalizeKeyValue(entity, route.keys);
+		} catch (const ODataParseException &e) {
+			return MakeError(400, "InvalidKey", e.what());
 		}
 		CompiledQuery compiled;
 		try {
 			SqlCompiler compiler;
-			compiled = compiler.CompileByKey(query, entity, route.keys, row_filter);
+			compiled = compiler.CompileByKey(query, entity, key_values, row_filter, &model);
 		} catch (const ODataParseException &e) {
 			return MakeError(400, "InvalidQuery", e.what());
 		}
@@ -652,8 +783,9 @@ HttpResponse HandleODataRequest(ODataServerState &state, const HttpRequest &requ
 		if (result->HasError()) {
 			return MakeError(500, "InternalError", result->GetError());
 		}
+		auto skip_columns = compiled.cursor_columns;
 		std::string members;
-		if (!SerializeFirstRowMembers(*result, members)) {
+		if (!SerializeFirstRowMembers(*result, members, skip_columns, compiled.expands)) {
 			return MakeError(404, "NotFound", "entity with key not found");
 		}
 		std::string body = "{\"@odata.context\":\"" + JsonEscape(EntityContextUri(cfg.base_path, entity.name, true)) +
@@ -675,10 +807,13 @@ HttpResponse HandleODataRequest(ODataServerState &state, const HttpRequest &requ
 	// the hidden count also replaces the second COUNT query used for nextLink.
 	const bool need_count = query.count || server_paged;
 	query.count = need_count;
+	// Server-driven paging uses an opaque tuple cursor instead of a numeric
+	// offset so inserts/deletes between pages cannot duplicate or drop rows.
+	query.cursor = server_paged || !query.skiptoken.empty();
 	CompiledQuery compiled;
 	try {
 		SqlCompiler compiler;
-		compiled = compiler.CompileCollection(query, entity, cfg.max_top, row_filter);
+		compiled = compiler.CompileCollection(query, entity, cfg.max_top, row_filter, &model);
 	} catch (const ODataParseException &e) {
 		return MakeError(400, "InvalidQuery", e.what());
 	}
@@ -692,6 +827,9 @@ HttpResponse HandleODataRequest(ODataServerState &state, const HttpRequest &requ
 	if (!compiled.count_column.empty()) {
 		skip_columns.push_back(compiled.count_column);
 	}
+	for (auto &column : compiled.cursor_columns) {
+		skip_columns.push_back(column);
+	}
 	auto response = MakeJson(200, "");
 	if (cfg.streaming) {
 		// DataChunk -> JSON -> HTTP chunked transfer. Only a bounded chunk is
@@ -701,10 +839,12 @@ HttpResponse HandleODataRequest(ODataServerState &state, const HttpRequest &requ
 		auto path = request.path;
 		auto raw_query = request.raw_query;
 		auto max_bytes = cfg.max_response_bytes;
+		auto expands = compiled.expands;
+		auto cursor_columns = compiled.cursor_columns;
 		// std::function needs a copyable closure: share the result handle.
 		auto shared_result = std::shared_ptr<duckdb::QueryResult>(std::move(result));
-		response.stream = [shared_result, skip_columns, count_column, emit_count, need_count, server_paged,
-		                   requested_top, current_skip, context_uri, path, raw_query,
+		response.stream = [shared_result, skip_columns, count_column, expands, cursor_columns, emit_count, need_count,
+		                   server_paged, requested_top, current_skip, context_uri, path, raw_query,
 		                   max_bytes](const HttpChunkWriter &write) {
 			size_t emitted = 0;
 			auto emit = [&](const std::string &fragment) {
@@ -722,6 +862,7 @@ HttpResponse HandleODataRequest(ODataServerState &state, const HttpRequest &requ
 					count = first->GetValue(count_index, 0).GetValue<int64_t>();
 				}
 			}
+			std::vector<std::string> cursor_values;
 			uint64_t rows = 0;
 			std::string prefix = "{\"@odata.context\":\"" + JsonEscape(context_uri) + "\"";
 			if (emit_count) {
@@ -730,20 +871,24 @@ HttpResponse HandleODataRequest(ODataServerState &state, const HttpRequest &requ
 			prefix += ",\"value\":[";
 			emit(prefix);
 			if (first) {
-				emit(SerializeChunkRows(*first, *shared_result, rows, skip_columns));
+				TrackCursor(*shared_result, *first, cursor_columns, cursor_values);
+				emit(SerializeChunkRows(*first, *shared_result, rows, skip_columns, expands));
 			}
 			while (true) {
 				auto chunk = shared_result->Fetch();
 				if (!chunk) {
 					break;
 				}
-				emit(SerializeChunkRows(*chunk, *shared_result, rows, skip_columns));
+				TrackCursor(*shared_result, *chunk, cursor_columns, cursor_values);
+				emit(SerializeChunkRows(*chunk, *shared_result, rows, skip_columns, expands));
 			}
 			std::string suffix = "]";
 			if (server_paged && requested_top >= 0 && rows == static_cast<uint64_t>(requested_top) &&
 			    count > current_skip + static_cast<int64_t>(rows)) {
+				auto token = EncodeCursor(cursor_values);
 				suffix += ",\"@odata.nextLink\":\"" +
-				          JsonEscape(NextLink(path, raw_query, current_skip + static_cast<int64_t>(rows))) + "\"";
+				          JsonEscape(NextLink(path, raw_query, current_skip + static_cast<int64_t>(rows), token)) +
+				          "\"";
 			}
 			suffix += "}";
 			emit(suffix);
@@ -761,16 +906,19 @@ HttpResponse HandleODataRequest(ODataServerState &state, const HttpRequest &requ
 		}
 	}
 	uint64_t rows = 0;
+	std::vector<std::string> cursor_values;
 	std::string rows_json;
 	if (first_chunk) {
-		rows_json = SerializeChunkRows(*first_chunk, *result, rows, skip_columns);
+		TrackCursor(*result, *first_chunk, compiled.cursor_columns, cursor_values);
+		rows_json = SerializeChunkRows(*first_chunk, *result, rows, skip_columns, compiled.expands);
 	}
 	while (true) {
 		auto chunk = result->Fetch();
 		if (!chunk) {
 			break;
 		}
-		rows_json += SerializeChunkRows(*chunk, *result, rows, skip_columns);
+		TrackCursor(*result, *chunk, compiled.cursor_columns, cursor_values);
+		rows_json += SerializeChunkRows(*chunk, *result, rows, skip_columns, compiled.expands);
 	}
 	std::string body =
 	    "{\"@odata.context\":\"" + JsonEscape(EntityContextUri(cfg.base_path, entity.name, false)) + "\"";
@@ -779,8 +927,11 @@ HttpResponse HandleODataRequest(ODataServerState &state, const HttpRequest &requ
 	}
 	if (server_paged && requested_top >= 0 && rows == static_cast<uint64_t>(requested_top) &&
 	    count > current_skip + static_cast<int64_t>(rows)) {
-		body += ",\"@odata.nextLink\":\"" +
-		        JsonEscape(NextLink(request.path, request.raw_query, current_skip + static_cast<int64_t>(rows))) + "\"";
+		auto token = EncodeCursor(cursor_values);
+		body +=
+		    ",\"@odata.nextLink\":\"" +
+		    JsonEscape(NextLink(request.path, request.raw_query, current_skip + static_cast<int64_t>(rows), token)) +
+		    "\"";
 	}
 	body += ",\"value\":[" + rows_json + "]}";
 	if (cfg.max_response_bytes >= 0 && static_cast<int64_t>(body.size()) > cfg.max_response_bytes) {

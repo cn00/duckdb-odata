@@ -1,0 +1,59 @@
+# name: test/sql/v03.test
+# description: v0.3 navigation, composite key and expand-depth registration
+# group: [sql]
+
+require odata
+
+statement ok
+CREATE TABLE customers (id BIGINT PRIMARY KEY, name VARCHAR)
+
+statement ok
+CREATE TABLE orders (id BIGINT PRIMARY KEY, customer_id BIGINT, total DECIMAL(10,2))
+
+statement ok
+CALL odata_expose('customers')
+
+statement ok
+CALL odata_expose('orders')
+
+statement ok
+CALL odata_navigation('orders', 'customer', 'customers', source_columns := ['customer_id'], target_columns := ['id'], cardinality := 'many-to-one')
+
+statement ok
+CALL odata_navigation('customers', 'orders', 'orders', source_columns := ['id'], target_columns := ['customer_id'], cardinality := 'one-to-many')
+
+statement ok
+CALL odata_navigation('orders', 'customer', 'customers', source_columns := ['customer_id'], target_columns := ['id'], cardinality := 'ONE_TO_MANY')
+
+statement error
+CALL odata_navigation('orders', 'bad', 'customers', source_columns := ['customer_id'], cardinality := 'many-to-one')
+----
+matching from/to column lists
+
+statement error
+CALL odata_navigation('orders', 'bad', 'customers', source_columns := ['customer_id'], target_columns := ['id'], cardinality := 'unknown')
+----
+invalid navigation cardinality
+
+statement ok
+CALL odata_entity('orders', keys := ['id', 'customer_id'])
+
+statement error
+CALL odata_entity('orders')
+----
+requires a table name and a key column
+
+statement ok
+SET odata_max_expand_depth = 2
+
+statement ok
+SET odata_max_expand_depth = 1
+
+# registration proves the new procedures are live; HTTP tests verify compilation.
+query I
+SELECT count(*) FROM odata_serve('http://127.0.0.1:0', token := '', streaming := false)
+----
+1
+
+statement ok
+CALL odata_stop()

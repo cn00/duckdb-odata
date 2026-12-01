@@ -76,6 +76,13 @@ struct OrderByTerm {
 	SortOrder order = SortOrder::ASC;
 };
 
+// v0.3 $expand item. `select` holds child properties requested through
+// `$select=nav/child`; empty means all child properties.
+struct ExpandItem {
+	std::string name;
+	std::vector<std::string> select;
+};
+
 // The normalized OData query (design doc section 10).
 struct ODataQuery {
 	std::string entity_set;
@@ -86,6 +93,11 @@ struct ODataQuery {
 	int64_t top = -1;
 	int64_t skip = -1;
 	bool count = false;
+	// v0.3: expanded navigation properties and tuple-based cursor paging.
+	std::vector<ExpandItem> expand;
+	std::string skiptoken;                  // raw decoded token (empty when absent)
+	std::vector<std::string> cursor_values; // values carried by the token
+	bool cursor = false;                    // request hidden cursor columns in SELECT
 };
 
 } // namespace duckdb_odata

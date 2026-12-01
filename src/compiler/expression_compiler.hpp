@@ -17,6 +17,7 @@
 #include <functional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace duckdb_odata {
@@ -35,6 +36,12 @@ public:
 		parameters = &params;
 	}
 
+	// Prefix property references with a table alias (e.g. `"src".`). Used when
+	// a query also joins expanded navigation targets.
+	void SetQualifier(std::string qualifier_p) {
+		qualifier = std::move(qualifier_p);
+	}
+
 private:
 	std::string CompileBinary(const BinaryExpr &expr);
 	std::string CompileUnary(const UnaryExpr &expr);
@@ -45,6 +52,7 @@ private:
 	const EdmEntity &entity;
 	std::unordered_map<std::string, const EdmProperty *> property_index;
 	std::vector<duckdb::Value> *parameters = nullptr;
+	std::string qualifier;
 };
 
 } // namespace duckdb_odata

@@ -23,6 +23,9 @@ std::string JsonEscape(const std::string &value);
 // Percent-decode a URL-encoded string (used for query strings and path segs).
 std::string UrlDecode(const std::string &input);
 
+// Percent-encode a value for a URL query string ('$' is kept for system options).
+std::string UrlEncode(const std::string &input);
+
 // Parse a URL query string into key/value pairs ($foo=bar&baz=qux). Values
 // are percent-decoded. Repeated keys are kept in order.
 std::vector<std::pair<std::string, std::string>> ParseQueryString(const std::string &query);
@@ -35,5 +38,12 @@ std::string Trim(const std::string &input);
 
 // True when `name` starts with `prefix` (case-sensitive).
 bool StartsWith(const std::string &name, const std::string &prefix);
+
+// Split on `delimiter`, ignoring separators inside quotes or parentheses.
+std::vector<std::string> SplitTopLevel(const std::string &input, char delimiter);
+
+// v0.3 cursor tokens: opaque base64url encoding of an ordered value list.
+std::string EncodeCursor(const std::vector<std::string> &values);
+std::vector<std::string> DecodeCursor(const std::string &token);
 
 } // namespace duckdb_odata

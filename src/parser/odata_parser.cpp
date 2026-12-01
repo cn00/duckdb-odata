@@ -271,6 +271,83 @@ std::vector<OrderByTerm> ParseOrderBy(const std::string &orderby) {
 	return result;
 }
 
+std::vector<ExpandItem> ParseExpand(const std::string &expand, int64_t max_depth) {
+	std::vector<ExpandItem> result;
+	if (expand.empty()) {
+		return result;
+	}
+	if (max_depth < 1) {
+		throw ODataParseException("$expand is disabled by odata_max_expand_depth");
+	}
+	std::vector<std::string> parts;
+	size_t start = 0;
+	int depth = 0;
+	bool quoted = false;
+	for (size_t i = 0; i <= expand.size(); i++) {
+		if (i < expand.size()) {
+			char c = expand[i];
+			if (c == '\'') {
+				quoted = !quoted;
+			} else if (!quoted && c == '(') {
+				depth++;
+			} else if (!quoted && c == ')') {
+				depth--;
+			} else if (!quoted && c == ',' && depth == 0) {
+				parts.push_back(expand.substr(start, i - start));
+				start = i + 1;
+			}
+			continue;
+		}
+		parts.push_back(expand.substr(start));
+	}
+	for (auto &part : parts) {
+		auto text = Trim(part);
+		if (text.empty()) {
+			throw ODataParseException("empty item in $expand");
+		}
+		// Only one level of navigation is supported in v0.3.
+		size_t path_segments = 1;
+		for (char c : text) {
+			if (c == '/') {
+				path_segments++;
+			}
+		}
+		if (static_cast<int64_t>(path_segments) > max_depth || path_segments > 1) {
+			throw ODataParseException("nested $expand exceeds odata_max_expand_depth (only one level is supported)");
+		}
+		ExpandItem item;
+		auto open = text.find('(');
+		if (open == std::string::npos) {
+			item.name = Trim(text);
+		} else {
+			if (text.empty() || text.back() != ')') {
+				throw ODataParseException("unterminated $expand options for '" + text + "'");
+			}
+			item.name = Trim(text.substr(0, open));
+			auto inner = text.substr(open + 1, text.size() - open - 2);
+			for (auto &option : ParseSelect(inner)) {
+				auto lower = ToLower(option);
+				if (lower.rfind("$select=", 0) == 0) {
+					for (auto &field : ParseSelect(option.substr(8))) {
+						item.select.push_back(field);
+					}
+				} else if (lower.rfind("select=", 0) == 0) {
+					for (auto &field : ParseSelect(option.substr(7))) {
+						item.select.push_back(field);
+					}
+				} else {
+					throw ODataParseException("unsupported $expand option '" + option + "'");
+				}
+			}
+		}
+		if (item.name.empty() || item.name.find(' ') != std::string::npos || item.name.find('/') != std::string::npos) {
+			throw ODataParseException("invalid navigation property name '" + item.name + "'");
+		}
+		result.push_back(std::move(item));
+	}
+	return result;
+}
+
 int64_t ParseNonNegativeInt(const std::string &name, const std::string &value) {
 	if (value.empty()) {
 		throw ODataParseException("empty value for $" + name);

@@ -15,6 +15,7 @@ test-http: all
 	python3 test/http/odata_http_test.py "$(DUCKDB_CLI)" "$(EXTENSION_PATH)"
 	python3 test/http/odata_write_test.py "$(DUCKDB_CLI)" "$(EXTENSION_PATH)"
 	python3 test/http/odata_v02_test.py "$(DUCKDB_CLI)" "$(EXTENSION_PATH)"
+	python3 test/http/odata_v03_test.py "$(DUCKDB_CLI)" "$(EXTENSION_PATH)"
 
 # Large-result latency/RSS measurement for the streaming transport (no fixed threshold).
 bench-http: all

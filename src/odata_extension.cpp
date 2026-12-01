@@ -116,6 +116,7 @@ struct ODataActionData : public TableFunctionData {
 	ODataActionKind kind;
 	std::string arg;                 // table / schema
 	std::string key;                 // odata_entity key column
+	std::vector<std::string> keys;   // v0.3 composite key columns
 	shared_ptr<DatabaseInstance> db; // strong ref keeps instance alive
 	int64_t max_top = 10000;
 };
@@ -137,6 +138,7 @@ struct ODataServeData : public TableFunctionData {
 	std::string base_path; // empty => "/odata"
 	int64_t max_top = 10000;
 	int64_t max_filter_depth = 64;
+	int64_t max_expand_depth = 1;
 	int64_t max_response_bytes = 104857600;
 	int64_t query_timeout_ms = 0;
 	int64_t page_size = 0;
@@ -198,6 +200,7 @@ unique_ptr<FunctionData> ServeBind(ClientContext &context, TableFunctionBindInpu
 	};
 	read_limit("odata_max_top", result->max_top);
 	read_limit("odata_max_filter_depth", result->max_filter_depth);
+	read_limit("odata_max_expand_depth", result->max_expand_depth);
 	read_limit("odata_max_response_bytes", result->max_response_bytes);
 	read_limit("odata_query_timeout_ms", result->query_timeout_ms);
 	read_limit("odata_page_size", result->page_size);
@@ -223,6 +226,7 @@ duckdb_odata::ODataServeConfig BuildServeConfig(const ODataServeData &serve, con
 	config.base_path = serve.base_path;
 	config.max_top = serve.max_top;
 	config.max_filter_depth = serve.max_filter_depth;
+	config.max_expand_depth = serve.max_expand_depth;
 	config.max_response_bytes = serve.max_response_bytes;
 	config.query_timeout_ms = serve.query_timeout_ms;
 	config.page_size = serve.page_size;
@@ -456,7 +460,9 @@ void ExposeExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk
 		bool replaced = false;
 		for (auto &b : state->bindings) {
 			if (StringUtil::Lower(b.name) == StringUtil::Lower(binding.name)) {
+				auto navigations = b.navigations;
 				b = binding;
+				b.navigations = std::move(navigations);
 				replaced = true;
 				break;
 			}
@@ -544,6 +550,100 @@ void ExposeSchemaExecute(ClientContext &context, TableFunctionInput &data_p, Dat
 	}
 }
 
+// v0.3: odata_navigation(source, name, target, from := [...], to := [...],
+// cardinality := 'many-to-one'|'one-to-many').
+struct ODataNavigationData : public TableFunctionData {
+	std::string source;
+	std::string name;
+	std::string target;
+	std::vector<std::string> from;
+	std::vector<std::string> to;
+	std::string cardinality = "many-to-one";
+	shared_ptr<DatabaseInstance> db;
+};
+
+unique_ptr<FunctionData> NavigationBind(ClientContext &context, TableFunctionBindInput &input,
+                                        vector<LogicalType> &return_types, vector<ODataColumnName> &names) {
+	auto result = make_uniq<ODataNavigationData>();
+	result->db = context.db;
+	if (input.inputs.size() < 3) {
+		throw InvalidInputException("odata_navigation requires source, name and target");
+	}
+	result->source = input.inputs[0].ToString();
+	result->name = input.inputs[1].ToString();
+	result->target = input.inputs[2].ToString();
+	auto read_list = [&](const char *key, std::vector<std::string> &out) {
+		auto it = input.named_parameters.find(key);
+		if (it == input.named_parameters.end() || it->second.IsNull()) {
+			return;
+		}
+		for (auto &value : duckdb::ListValue::GetChildren(it->second)) {
+			out.push_back(value.ToString());
+		}
+	};
+	read_list("source_columns", result->from);
+	read_list("target_columns", result->to);
+	auto it = input.named_parameters.find("cardinality");
+	if (it != input.named_parameters.end() && !it->second.IsNull()) {
+		result->cardinality = it->second.ToString();
+	}
+	return_types.push_back(LogicalType::VARCHAR);
+	names.emplace_back("Success");
+	return std::move(result);
+}
+
+std::shared_ptr<ODataServerState> GetStateFor(ClientContext &context);
+
+void NavigationExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
+	auto &global = data_p.global_state->Cast<ODataGlobalState>();
+	if (global.done) {
+		return;
+	}
+	global.done = true;
+	auto &d = data_p.bind_data->Cast<ODataNavigationData>();
+	if (d.name.empty() || d.from.empty() || d.from.size() != d.to.size()) {
+		throw InvalidInputException("odata_navigation needs a name and matching from/to column lists");
+	}
+	duckdb_odata::EdmNavigationProperty nav;
+	nav.name = d.name;
+	nav.target = d.target;
+	nav.from_columns = d.from;
+	nav.to_columns = d.to;
+	try {
+		nav.cardinality = duckdb_odata::ParseNavigationCardinality(d.cardinality);
+	} catch (const duckdb_odata::ODataParseException &e) {
+		throw InvalidInputException("odata_navigation failed: %s", e.what());
+	}
+	auto state = GetStateFor(context);
+	std::lock_guard<std::mutex> lock(state->mu);
+	duckdb_odata::EntityBinding *source = nullptr;
+	bool target_found = false;
+	for (auto &b : state->bindings) {
+		if (StringUtil::Lower(b.name) == StringUtil::Lower(d.source)) {
+			source = &b;
+		}
+		if (StringUtil::Lower(b.name) == StringUtil::Lower(d.target)) {
+			target_found = true;
+		}
+	}
+	if (!source || !target_found) {
+		throw InvalidInputException("odata_navigation failed: source and target entity sets must be exposed");
+	}
+	bool replaced = false;
+	for (auto &existing : source->navigations) {
+		if (StringUtil::Lower(existing.name) == StringUtil::Lower(nav.name)) {
+			existing = nav;
+			replaced = true;
+			break;
+		}
+	}
+	if (!replaced) {
+		source->navigations.push_back(std::move(nav));
+	}
+	SetOutputCardinality(output, 1);
+	output.data[0].SetValue(0, Value("Navigation registered"));
+}
+
 unique_ptr<FunctionData> EntityBind(ClientContext &context, TableFunctionBindInput &input,
                                     vector<LogicalType> &return_types, vector<ODataColumnName> &names) {
 	auto data = CommonBind(context, ODataActionKind::ENTITY, input, return_types, names);
@@ -554,6 +654,12 @@ unique_ptr<FunctionData> EntityBind(ClientContext &context, TableFunctionBindInp
 	auto it = input.named_parameters.find("key");
 	if (it != input.named_parameters.end()) {
 		d.key = it->second.ToString();
+	}
+	it = input.named_parameters.find("keys");
+	if (it != input.named_parameters.end() && !it->second.IsNull()) {
+		for (auto &value : duckdb::ListValue::GetChildren(it->second)) {
+			d.keys.push_back(value.ToString());
+		}
 	}
 	return data;
 }
@@ -584,7 +690,7 @@ void ActionExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk
 		break;
 	}
 	case ODataActionKind::ENTITY: {
-		if (action.arg.empty() || action.key.empty()) {
+		if (action.arg.empty() || (action.key.empty() && action.keys.empty())) {
 			throw InvalidInputException("odata_entity requires a table name and a key column");
 		}
 		EntityBinding binding;
@@ -595,7 +701,11 @@ void ActionExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk
 		} catch (const duckdb_odata::ODataParseException &e) {
 			throw InvalidInputException("odata_entity failed: %s", e.what());
 		}
-		binding.configured_keys.push_back(action.key);
+		if (!action.keys.empty()) {
+			binding.configured_keys = action.keys;
+		} else {
+			binding.configured_keys.push_back(action.key);
+		}
 		auto state = GetStateFor(context);
 		std::lock_guard<std::mutex> lock(state->mu);
 		bool replaced = false;
@@ -777,6 +887,8 @@ void RegisterOptions(DatabaseInstance &db) {
 	                          Value::BIGINT(10000));
 	config.AddExtensionOption("odata_max_filter_depth", "Maximum nesting depth of $filter", LogicalType::BIGINT,
 	                          Value::BIGINT(64));
+	config.AddExtensionOption("odata_max_expand_depth", "Maximum navigation expand depth (v0.3: 1)",
+	                          LogicalType::BIGINT, Value::BIGINT(1));
 	config.AddExtensionOption("odata_max_response_bytes", "Maximum response body size in bytes", LogicalType::BIGINT,
 	                          Value::BIGINT(104857600));
 	config.AddExtensionOption("odata_query_timeout_ms", "Query timeout in ms (0 = disabled)", LogicalType::BIGINT,
@@ -838,8 +950,15 @@ void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(expose_schema);
 
 	TableFunction entity("odata_entity", {LogicalType::VARCHAR}, ActionExecute, EntityBind, CommonInit);
-	AddNamedParameters(entity, {{"key", LogicalType::VARCHAR}});
+	AddNamedParameters(entity, {{"key", LogicalType::VARCHAR}, {"keys", LogicalType::LIST(LogicalType::VARCHAR)}});
 	loader.RegisterFunction(entity);
+
+	TableFunction navigation("odata_navigation", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
+	                         NavigationExecute, NavigationBind, CommonInit);
+	AddNamedParameters(navigation, {{"source_columns", LogicalType::LIST(LogicalType::VARCHAR)},
+	                                {"target_columns", LogicalType::LIST(LogicalType::VARCHAR)},
+	                                {"cardinality", LogicalType::VARCHAR}});
+	loader.RegisterFunction(navigation);
 
 	TableFunction status("odata_status", {}, StatusExecute, StatusBind, StatusInit);
 	loader.RegisterFunction(status);
@@ -901,7 +1020,7 @@ std::string ODataExtension::Name() {
 }
 
 std::string ODataExtension::Version() const {
-	return "0.2.0";
+	return "0.3.0";
 }
 
 } // namespace duckdb

@@ -62,6 +62,7 @@ struct ODataServeConfig {
 	std::string jwt_secret;
 	int64_t max_top = 10000;
 	int64_t max_filter_depth = 64;
+	int64_t max_expand_depth = 1;
 	int64_t max_response_bytes = 104857600;
 	int64_t query_timeout_ms = 0;
 	int64_t page_size = 0;
@@ -96,6 +97,7 @@ public:
 	RemoteBackendConfig remote;
 	int64_t max_top = 10000;
 	int64_t max_filter_depth = 64;
+	int64_t max_expand_depth = 1;
 	int64_t max_response_bytes = 104857600;
 	int64_t query_timeout_ms = 0;
 	int64_t page_size = 0;              // 0 disables server-driven paging

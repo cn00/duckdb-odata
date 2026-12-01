@@ -33,6 +33,8 @@ struct EntityBinding {
 	// Empty means every column is public. A non-empty list is an explicit
 	// column-level allow-list configured by odata_expose(..., columns := [...]).
 	std::vector<std::string> configured_columns;
+	// v0.3: relationships registered through odata_navigation().
+	std::vector<EdmNavigationProperty> navigations;
 };
 
 // Parse a DuckDB-qualified identifier into binding fields.

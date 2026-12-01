@@ -1,4 +1,4 @@
-# duckdb-odata — OData support matrix (v0.1)
+# duckdb-odata — OData support matrix (v0.3)
 
 What a client can rely on in the current version, and what is staged.
 
@@ -9,16 +9,16 @@ What a client can rely on in the current version, and what is staged.
 | `GET /health` | ✅ `{"status":"ok"}` |
 | `GET /odata` (service document) | ✅ lists exposed entity sets |
 | `GET /odata/$metadata` | ✅ generated EDMX/CSDL XML from the live DuckDB catalog |
-| `$metadata` entity types, keys, properties | ✅ scalar properties; complex types skipped with `Edm.String` fallback in XML (not projected) |
+| `$metadata` entity types, keys, properties | ✅ scalar and complex properties; `<NavigationProperty>` for registered relationships |
 
 ## Entity access
 
 | Operation | Status |
 | --- | --- |
 | `GET /odata/{entity}` (collection) | ✅ |
-| `GET /odata/{entity}({key})` single entity | ✅ single-key lookups |
-| Compound keys | ⏳ v0.2 |
-| Navigation properties / `$expand` | ⏳ v0.3 |
+| `GET /odata/{entity}({key})` single entity | ✅ single and composite keys |
+| Compound keys | ✅ `(1,'A')` or `(id=1,tenant='A')` |
+| Navigation properties / `$expand` | ✅ one level, registered via `odata_navigation` |
 | CRUD (POST/PATCH/DELETE) | ✅ opt-in with `read_only := false`; see [writes.md](writes.md) |
 
 ## Query options
@@ -32,8 +32,10 @@ What a client can rely on in the current version, and what is staged.
 | `$skip=n` | ✅ | |
 | `$count=true` | ✅ | window `COUNT(*) OVER ()` in the data query (one snapshot) |
 | `$format=json` | ✅ tolerated | others rejected with 400 |
-| `$expand`, `$search`, `$apply`, `$skiptoken`, … | ❌ 400 | staged |
-| `@odata.nextLink` pagination | ✅ | `odata_page_size` server-driven paging |
+| `$expand=nav` | ✅ | one level; nested `$select=nav/child` supported |
+| `$skiptoken` | ✅ | opaque cursor from `@odata.nextLink` (ASC/DESC, key tie-breaker) |
+| `$search`, `$apply`, `$skiptoken` with mixed directions | ❌ 400 | staged / invalid |
+| `@odata.nextLink` pagination | ✅ | `odata_page_size` server-driven paging with `$skiptoken` |
 
 ## `$filter` grammar
 
@@ -82,7 +84,13 @@ DuckDB → EDM mapping (see `src/metadata/edm_model.*`):
 | TIMESTAMP / TIMESTAMPTZ | Edm.DateTimeOffset |
 | UUID | Edm.Guid |
 | BLOB/BINARY | Edm.Binary (base64) |
-| LIST/STRUCT/MAP/UNION/JSON/… | not projected in v0.1 |
+| LIST / ARRAY | `Collection(Edm.String)` in EDMX; JSON array in responses |
+| STRUCT | `Edm.String` in EDMX; nested JSON object in responses |
+| MAP | `Edm.String` in EDMX; `[{"key":...,"value":...}]` in responses |
+| UNION | `Edm.String` in EDMX; `{"$type":...,"value":...}` in responses |
+| JSON | `Edm.String` in EDMX; embedded as raw JSON |
+| INTERVAL | Edm.Duration; text/ISO-like string in responses |
+| GEOMETRY | Edm.String; WKB text fallback (no spatial semantics) |
 
 ## Conventions
 
@@ -113,4 +121,11 @@ DuckDB → EDM mapping (see `src/metadata/edm_model.*`):
   on the remote side's timeout.
 - `odata_max_response_bytes` returns 413 for buffered responses; for streamed
   responses an over-limit document truncates the connection (status already sent).
-- non-scalar columns are not exposed.
+- `$expand` supports one navigation level (`odata_max_expand_depth`, default 1);
+  nested `a/b` paths and `$search`/`$apply` are rejected with 400.
+- `@odata.count` counts parent entities, not nested collection elements.
+- Complex properties can be selected/expanded but cannot be used in `$filter`
+  or `$orderby` (400). `$skiptoken` requires a uniform ASC or DESC ordering;
+  mixed directions are rejected.
+- Cursor tokens are opaque and tied to the exposed key/ordering columns; do not
+  persist them across schema changes.

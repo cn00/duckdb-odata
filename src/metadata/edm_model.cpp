@@ -1,12 +1,14 @@
 #include "metadata/edm_model.hpp"
 
 #include "common/string_util.hpp"
+#include "parser/errors.hpp"
 
 namespace duckdb_odata {
 
 EdmType DuckDBTypeToEdm(const std::string &duckdb_type, bool &serializable) {
 	serializable = true;
-	auto t = ToLower(duckdb_type);
+	auto full = Trim(ToLower(duckdb_type));
+	auto t = full;
 	// Strip any parameters like DECIMAL(18,3), VARCHAR(10), TIME(3)
 	auto paren = t.find('(');
 	if (paren != std::string::npos) {
@@ -64,8 +66,40 @@ EdmType DuckDBTypeToEdm(const std::string &duckdb_type, bool &serializable) {
 	if (t == "blob" || t == "bytea" || t == "binary" || t == "varbinary" || t == "bit" || t == "bitstring") {
 		return EdmType::BINARY;
 	}
-	// Everything else is not supported in v0.1 (LIST, STRUCT, MAP, UNION,
-	// JSON, INTERVAL, GEOMETRY, ...) per the design doc's type notes.
+	// v0.3 richer types. DuckDB reports arrays as `TYPE[N]` and lists as
+	// `TYPE[]`; STRUCT/MAP/UNION are reported with their full type signature.
+	if (t == "json") {
+		return EdmType::JSON;
+	}
+	if (t == "interval") {
+		return EdmType::INTERVAL;
+	}
+	if (t == "geometry" || t == "geography" || t == "wkb_blob") {
+		return EdmType::GEOMETRY;
+	}
+	if (!t.empty() && t.back() == ']') {
+		auto open = t.find('[');
+		if (open != std::string::npos) {
+			auto size_text = t.substr(open + 1, t.size() - open - 2);
+			bool is_array = !size_text.empty();
+			for (char c : size_text) {
+				if (c < '0' || c > '9') {
+					is_array = false;
+					break;
+				}
+			}
+			return is_array ? EdmType::ARRAY : EdmType::LIST;
+		}
+	}
+	if (full.rfind("struct(", 0) == 0) {
+		return EdmType::STRUCT;
+	}
+	if (full.rfind("map(", 0) == 0) {
+		return EdmType::MAP;
+	}
+	if (full.rfind("union(", 0) == 0) {
+		return EdmType::UNION;
+	}
 	serializable = false;
 	return EdmType::UNSUPPORTED;
 }
@@ -100,6 +134,17 @@ const char *EdmTypeName(EdmType type) {
 		return "Edm.Guid";
 	case EdmType::BINARY:
 		return "Edm.Binary";
+	case EdmType::LIST:
+	case EdmType::ARRAY:
+		return "Collection(Edm.String)";
+	case EdmType::INTERVAL:
+		return "Edm.Duration";
+	case EdmType::STRUCT:
+	case EdmType::MAP:
+	case EdmType::UNION:
+	case EdmType::JSON:
+	case EdmType::GEOMETRY:
+		return "Edm.String";
 	default:
 		return "Edm.String";
 	}
@@ -107,6 +152,33 @@ const char *EdmTypeName(EdmType type) {
 
 bool IsSupportedEdmType(EdmType type) {
 	return type != EdmType::UNSUPPORTED;
+}
+
+bool IsComplexEdmType(EdmType type) {
+	switch (type) {
+	case EdmType::LIST:
+	case EdmType::ARRAY:
+	case EdmType::STRUCT:
+	case EdmType::MAP:
+	case EdmType::UNION:
+	case EdmType::JSON:
+	case EdmType::INTERVAL:
+	case EdmType::GEOMETRY:
+		return true;
+	default:
+		return false;
+	}
+}
+
+NavigationCardinality ParseNavigationCardinality(const std::string &text) {
+	auto lower = ToLower(text);
+	if (lower == "many-to-one" || lower == "many_to_one" || lower == "manytoone") {
+		return NavigationCardinality::MANY_TO_ONE;
+	}
+	if (lower == "one-to-many" || lower == "one_to_many" || lower == "onetomany") {
+		return NavigationCardinality::ONE_TO_MANY;
+	}
+	throw ODataParseException("invalid navigation cardinality '" + text + "' (expected many-to-one or one-to-many)");
 }
 
 std::string XmlEscape(const std::string &s) {
@@ -164,6 +236,15 @@ std::string GenerateEdmx(const EdmModel &model) {
 				xml += " Nullable=\"false\"";
 			}
 			xml += "/>\n";
+		}
+		for (auto &nav : entity.navigations) {
+			xml += "        <NavigationProperty Name=\"" + XmlEscape(nav.name) + "\" Type=\"";
+			if (nav.cardinality == NavigationCardinality::ONE_TO_MANY) {
+				xml += "Collection(DuckDB." + XmlEscape(nav.target) + ")";
+			} else {
+				xml += "DuckDB." + XmlEscape(nav.target);
+			}
+			xml += "\"/>\n";
 		}
 		xml += "      </EntityType>\n";
 	}

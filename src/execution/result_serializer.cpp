@@ -99,11 +99,64 @@ bool IsSkipped(const std::string &column, const std::vector<std::string> &skip_c
 	return false;
 }
 
+bool IsExpandColumn(const std::string &column, const std::vector<JsonExpand> &expands) {
+	for (auto &expand : expands) {
+		if (ToLower(column) == ToLower(expand.column)) {
+			return true;
+		}
+		if (!expand.collection && column.size() > expand.column.size() &&
+		    ToLower(column.substr(0, expand.column.size())) == ToLower(expand.column)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// Append `"nav":{...}` / `"nav":[...]` members for the expanded properties of
+// one row. All values come from the same DataChunk row: no extra query and no
+// per-entity buffering is needed.
+void AppendExpandMembers(std::string &out, duckdb::DataChunk &chunk, duckdb::QueryResult &result, duckdb::idx_t row,
+                         const std::vector<JsonExpand> &expands) {
+	for (auto &expand : expands) {
+		out += ",\"" + JsonEscape(expand.name) + "\":";
+		if (expand.collection) {
+			auto index = FindColumnIndex(result, expand.column);
+			if (index >= chunk.ColumnCount()) {
+				out += "[]";
+				continue;
+			}
+			auto value = chunk.GetValue(index, row);
+			out += value.IsNull() ? "[]" : ValueToJson(value);
+			continue;
+		}
+		out += "{";
+		bool first = true;
+		for (auto &child : expand.columns) {
+			auto column = expand.column + child;
+			auto index = FindColumnIndex(result, column);
+			if (index >= chunk.ColumnCount()) {
+				continue;
+			}
+			if (!first) {
+				out += ",";
+			}
+			first = false;
+			out += "\"" + JsonEscape(child) + "\":" + ValueToJson(chunk.GetValue(index, row));
+		}
+		out += "}";
+	}
+}
+
 } // namespace
 
 std::string ValueToJson(const Value &value) {
 	if (value.IsNull()) {
 		return "null";
+	}
+	// The DuckDB JSON extension stores JSON as VARCHAR with a "JSON" alias.
+	// Its text is already valid JSON, so emit it verbatim instead of quoting.
+	if (ToLower(value.type().GetAlias()) == "json") {
+		return value.ToString();
 	}
 	switch (value.type().id()) {
 	case duckdb::LogicalTypeId::BOOLEAN:
@@ -142,6 +195,61 @@ std::string ValueToJson(const Value &value) {
 		auto blob = value.GetValue<std::string>();
 		return "\"" + Base64Encode(blob.data(), blob.size()) + "\"";
 	}
+	case duckdb::LogicalTypeId::LIST:
+	case duckdb::LogicalTypeId::ARRAY: {
+		auto &children = value.type().id() == duckdb::LogicalTypeId::LIST ? duckdb::ListValue::GetChildren(value)
+		                                                                  : duckdb::ArrayValue::GetChildren(value);
+		std::string out = "[";
+		for (size_t i = 0; i < children.size(); i++) {
+			if (i > 0) {
+				out += ",";
+			}
+			out += ValueToJson(children[i]);
+		}
+		return out + "]";
+	}
+	case duckdb::LogicalTypeId::STRUCT:
+	case duckdb::LogicalTypeId::TUPLE: {
+		auto &children = duckdb::StructValue::GetChildren(value);
+		std::string out = "{";
+		for (size_t i = 0; i < children.size(); i++) {
+			if (i > 0) {
+				out += ",";
+			}
+			auto &name = duckdb::StructType::IsUnnamed(value.type())
+			                 ? duckdb::TupleType::GetChildName(i)
+			                 : static_cast<const std::string &>(duckdb::StructType::GetChildName(value.type(), i));
+			out += "\"" + JsonEscape(name) + "\":" + ValueToJson(children[i]);
+		}
+		return out + "}";
+	}
+	case duckdb::LogicalTypeId::MAP: {
+		// DuckDB MAP has no OData equivalent; expose it as an array of
+		// {"key": ..., "value": ...} pairs (documented in odata-support.md).
+		auto &children = duckdb::MapValue::GetChildren(value);
+		std::string out = "[";
+		for (size_t i = 0; i < children.size(); i++) {
+			if (i > 0) {
+				out += ",";
+			}
+			auto &entry = children[i];
+			auto &fields = duckdb::StructValue::GetChildren(entry);
+			std::string key = !fields.empty() ? ValueToJson(fields[0]) : "null";
+			std::string val = fields.size() > 1 ? ValueToJson(fields[1]) : "null";
+			out += "{\"key\":" + key + ",\"value\":" + val + "}";
+		}
+		return out + "]";
+	}
+	case duckdb::LogicalTypeId::UNION: {
+		auto tag = duckdb::UnionValue::GetTag(value);
+		auto &name = duckdb::UnionType::GetMemberName(value.type(), tag);
+		std::string out = "{\"$type\":\"" + JsonEscape(static_cast<const std::string &>(name)) + "\",\"value\":";
+		out += ValueToJson(duckdb::UnionValue::GetValue(value));
+		return out + "}";
+	}
+	case duckdb::LogicalTypeId::INTERVAL:
+	case duckdb::LogicalTypeId::GEOMETRY:
+		return "\"" + JsonEscape(value.ToString()) + "\"";
 	default:
 		// fallback: string-ify so the payload stays valid JSON
 		return "\"" + JsonEscape(value.ToString()) + "\"";
@@ -158,7 +266,7 @@ duckdb::idx_t FindColumnIndex(duckdb::QueryResult &result, const std::string &na
 }
 
 std::string SerializeChunkRows(duckdb::DataChunk &chunk, duckdb::QueryResult &result, uint64_t &rows_out,
-                               const std::vector<std::string> &skip_columns) {
+                               const std::vector<std::string> &skip_columns, const std::vector<JsonExpand> &expands) {
 	std::string body;
 	auto n = chunk.size();
 	for (duckdb::idx_t r = 0; r < n; r++) {
@@ -169,7 +277,7 @@ std::string SerializeChunkRows(duckdb::DataChunk &chunk, duckdb::QueryResult &re
 		bool first_column = true;
 		for (duckdb::idx_t c = 0; c < chunk.ColumnCount(); c++) {
 			auto &name = static_cast<const std::string &>(result.ColumnName(c));
-			if (IsSkipped(name, skip_columns)) {
+			if (IsSkipped(name, skip_columns) || IsExpandColumn(name, expands)) {
 				continue;
 			}
 			if (!first_column) {
@@ -179,14 +287,17 @@ std::string SerializeChunkRows(duckdb::DataChunk &chunk, duckdb::QueryResult &re
 			body += "\"" + JsonEscape(name) + "\":";
 			body += ValueToJson(chunk.GetValue(c, r));
 		}
+		if (!expands.empty()) {
+			AppendExpandMembers(body, chunk, result, r, expands);
+		}
 		body += "}";
 		rows_out++;
 	}
 	return body;
 }
 
-std::string SerializeRows(duckdb::QueryResult &result, uint64_t &rows_out,
-                          const std::vector<std::string> &skip_columns) {
+std::string SerializeRows(duckdb::QueryResult &result, uint64_t &rows_out, const std::vector<std::string> &skip_columns,
+                          const std::vector<JsonExpand> &expands) {
 	std::string body;
 	rows_out = 0;
 	while (true) {
@@ -194,13 +305,13 @@ std::string SerializeRows(duckdb::QueryResult &result, uint64_t &rows_out,
 		if (!chunk) {
 			break;
 		}
-		body += SerializeChunkRows(*chunk, result, rows_out, skip_columns);
+		body += SerializeChunkRows(*chunk, result, rows_out, skip_columns, expands);
 	}
 	return body;
 }
 
 bool SerializeFirstRowMembers(duckdb::QueryResult &result, std::string &out,
-                              const std::vector<std::string> &skip_columns) {
+                              const std::vector<std::string> &skip_columns, const std::vector<JsonExpand> &expands) {
 	auto chunk = result.Fetch();
 	if (!chunk || chunk->size() == 0) {
 		return false;
@@ -209,7 +320,7 @@ bool SerializeFirstRowMembers(duckdb::QueryResult &result, std::string &out,
 	bool first = true;
 	for (duckdb::idx_t c = 0; c < chunk->ColumnCount(); c++) {
 		auto &name = static_cast<const std::string &>(result.ColumnName(c));
-		if (IsSkipped(name, skip_columns)) {
+		if (IsSkipped(name, skip_columns) || IsExpandColumn(name, expands)) {
 			continue;
 		}
 		if (!first) {
@@ -218,6 +329,14 @@ bool SerializeFirstRowMembers(duckdb::QueryResult &result, std::string &out,
 		first = false;
 		out += "\"" + JsonEscape(name) + "\":";
 		out += ValueToJson(chunk->GetValue(c, r));
+	}
+	if (!expands.empty()) {
+		std::string nested;
+		AppendExpandMembers(nested, *chunk, result, r, expands);
+		if (!out.empty() && !nested.empty()) {
+			out += ",";
+		}
+		out += nested.substr(nested.empty() ? 0 : 1); // drop the leading comma
 	}
 	return true;
 }

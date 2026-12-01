@@ -8,6 +8,7 @@
 //===----------------------------------------------------------------------===//
 #pragma once
 
+#include "execution/result_serializer.hpp"
 #include "metadata/edm_model.hpp"
 #include "parser/ast.hpp"
 
@@ -26,6 +27,9 @@ struct CompiledQuery {
 	std::string count_column;
 	// Literal values from $filter/$key, bound as prepared-statement parameters.
 	std::vector<duckdb::Value> parameters;
+	// v0.3: expanded navigation properties and hidden paging cursor columns.
+	std::vector<JsonExpand> expands;
+	std::vector<std::string> cursor_columns;
 	bool is_count = false;
 };
 
@@ -36,18 +40,20 @@ public:
 	// row_filter: an authorization-derived predicate (e.g. tenant isolation);
 	// it is combined with $filter and validated identifiers before emission.
 	CompiledQuery CompileCollection(const ODataQuery &query, const EdmEntity &entity, int64_t max_top,
-	                                const std::string &row_filter = "") const;
+	                                const std::string &row_filter = "", const EdmModel *model = nullptr) const;
 	// Compile a COUNT(*) query honoring only the filter and row policy.
 	CompiledQuery CompileCount(const ODataQuery &query, const EdmEntity &entity,
 	                           const std::string &row_filter = "") const;
 	// Compile a single-entity lookup by key value(s).
 	CompiledQuery CompileByKey(const ODataQuery &query, const EdmEntity &entity,
-	                           const std::vector<std::string> &key_values, const std::string &row_filter = "") const;
+	                           const std::vector<std::string> &key_values, const std::string &row_filter = "",
+	                           const EdmModel *model = nullptr) const;
 
 private:
-	std::string CompileSelectList(const ODataQuery &query, const EdmEntity &entity) const;
+	std::string CompileSelectList(const ODataQuery &query, const EdmEntity &entity,
+	                              const std::vector<JsonExpand> &expands, const std::string &qualifier) const;
 	std::string CompileFilterText(const ODataQuery &query, const EdmEntity &entity,
-	                              std::vector<duckdb::Value> &parameters) const;
+	                              std::vector<duckdb::Value> &parameters, const std::string &qualifier) const;
 };
 
 } // namespace duckdb_odata

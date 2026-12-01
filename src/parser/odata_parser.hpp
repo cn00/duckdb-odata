@@ -25,6 +25,10 @@ std::vector<std::string> ParseSelect(const std::string &select);
 // Parse the comma-separated $orderby list ("prop [asc|desc], ...").
 std::vector<OrderByTerm> ParseOrderBy(const std::string &orderby);
 
+// v0.3: parse $expand. `max_depth` limits the number of path segments; only
+// one level is supported, so any '/' is rejected when depth is exceeded.
+std::vector<ExpandItem> ParseExpand(const std::string &expand, int64_t max_depth);
+
 // Parse a non-negative integer option such as $top / $skip.
 int64_t ParseNonNegativeInt(const std::string &name, const std::string &value);
 

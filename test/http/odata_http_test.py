@@ -226,7 +226,7 @@ CALL odata_serve('http://{HOST}:{PORT}', token := 'secret');
         check("server-driven page has 2 rows", s == 200 and len(doc["value"]) == 2, b)
         check("keys in row", doc["value"][0]["id"] == 1 and doc["value"][0]["name"] == "Alice", b)
         next_link = doc.get("@odata.nextLink", "")
-        check("server-driven page has nextLink", next_link.endswith("$skip=2"), b)
+        check("server-driven page has nextLink", "$skiptoken=" in next_link, b)
         s, b = get(next_link, token="secret")
         doc = json.loads(b)
         check("nextLink resumes collection", s == 200 and [r["id"] for r in doc["value"]] == [3], b)
@@ -274,7 +274,7 @@ CALL odata_serve('http://{HOST}:{PORT}', token := 'secret');
         check("process survives double-quote filter", proc.poll() is None, "")
 
         s, b = get("/odata/customers?$expand=customer", token="secret")
-        check("unsupported option -> 400", s == 400, b)
+        check("unknown $expand target -> 400", s == 400, b)
 
         s, b = get("/odata/private_data", token="secret")
         doc = json.loads(b)

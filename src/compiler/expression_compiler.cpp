@@ -97,7 +97,10 @@ std::string ExpressionCompiler::ResolveProperty(const std::string &name) {
 	if (it == property_index.end()) {
 		throw ODataParseException("property '" + name + "' does not exist on entity '" + entity.name + "'");
 	}
-	return QuoteIdentifier(it->second->name);
+	if (IsComplexEdmType(it->second->edm_type)) {
+		throw ODataParseException("property '" + name + "' has a complex type and cannot be used in $filter");
+	}
+	return qualifier + QuoteIdentifier(it->second->name);
 }
 
 std::string ExpressionCompiler::CompileBinary(const BinaryExpr &expr) {

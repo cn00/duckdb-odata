@@ -255,6 +255,7 @@ EdmEntity MetadataGenerator::BuildEntity(const EntityBinding &binding) const {
 		entity.properties.push_back(std::move(p));
 	}
 	entity.has_key = !keys.empty();
+	entity.navigations = binding.navigations;
 	return entity;
 }
 
