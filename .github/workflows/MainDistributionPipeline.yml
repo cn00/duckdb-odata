@@ -27,6 +27,7 @@ jobs:
   duckdb-v1-build:
     name: Build extension binaries (v1.5.6)
     uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v2.0-cyanoptera
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v0.1')
     with:
       duckdb_version: v1.5.6
       ci_tools_version: v2.0-cyanoptera
@@ -47,7 +48,7 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs:
       - duckdb-stable-build
-      - duckdb-v1-build
+      # - duckdb-v1-build
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -197,7 +198,7 @@ jobs:
   # only stable releases
   lambda-container:
     name: Publish Lambda image to GHCR (${{ github.ref_name }})
-    # if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: duckdb-stable-build
     runs-on: ubuntu-latest
     permissions:
