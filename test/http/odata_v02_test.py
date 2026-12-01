@@ -21,8 +21,11 @@ import urllib.request
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DUCKDB = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("DUCKDB", "build/release/duckdb")
-EXT = sys.argv[2] if len(sys.argv) > 2 else os.environ.get(
-    "ODATA_EXT", "build/release/extension/odata/odata.duckdb_extension")
+EXT = (
+    sys.argv[2]
+    if len(sys.argv) > 2
+    else os.environ.get("ODATA_EXT", "build/release/extension/odata/odata.duckdb_extension")
+)
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 failures = []
 
@@ -46,8 +49,14 @@ def jwt(secret, claims):
 
 
 def start(sql_lines):
-    proc = subprocess.Popen([DUCKDB, "-unsigned"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, bufsize=1)
+    proc = subprocess.Popen(
+        [DUCKDB, "-unsigned"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
     for line in sql_lines:
         statement = line.strip()
         if statement and not statement.endswith(";"):
@@ -116,9 +125,11 @@ def policy_sql():
 
 
 def test_auth_rls_count_streaming(port):
-    proc = start([f"LOAD '{EXT}'"] + policy_sql() + [
-        f"CALL odata_serve('http://127.0.0.1:{port}', token := '', auth := 'basic')"
-    ])
+    proc = start(
+        [f"LOAD '{EXT}'"]
+        + policy_sql()
+        + [f"CALL odata_serve('http://127.0.0.1:{port}', token := '', auth := 'basic')"]
+    )
     try:
         check("basic auth server started", wait(port, {"Authorization": basic("alice", "pw-a")}))
         alice = {"Authorization": basic("alice", "pw-a")}
@@ -128,24 +139,34 @@ def test_auth_rls_count_streaming(port):
         check("streamed with chunked encoding", headers.get("Transfer-Encoding", "").lower() == "chunked")
         doc = json.loads(payload)
         check("count from same snapshot", doc.get("@odata.count") == 2, payload[:200])
-        check("RLS hides other tenant", len(doc.get("value", [])) == 1 and doc["value"][0]["tenant"] == "A",
-              payload[:200])
-        check("ISO8601 timestamp with T and Z",
-              bool(re.search(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", doc["value"][0]["created"])),
-              doc["value"][0].get("created", ""))
-        check("timestamp with zone preserved", "+00:00" in doc["value"][0]["created_tz"],
-              doc["value"][0].get("created_tz", ""))
+        check(
+            "RLS hides other tenant", len(doc.get("value", [])) == 1 and doc["value"][0]["tenant"] == "A", payload[:200]
+        )
+        check(
+            "ISO8601 timestamp with T and Z",
+            bool(re.search(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", doc["value"][0]["created"])),
+            doc["value"][0].get("created", ""),
+        )
+        check(
+            "timestamp with zone preserved",
+            "+00:00" in doc["value"][0]["created_tz"],
+            doc["value"][0].get("created_tz", ""),
+        )
         check("synthetic count column hidden", "__odata_count" not in doc["value"][0], payload[:200])
 
         status, _, payload = request(port, "/odata/events?$count=true", headers=bob)
         doc = json.loads(payload) if status == 200 else {}
-        check("second tenant isolated", status == 200 and doc.get("@odata.count") == 1 and
-              doc["value"][0]["tenant"] == "B", payload[:200])
+        check(
+            "second tenant isolated",
+            status == 200 and doc.get("@odata.count") == 1 and doc["value"][0]["tenant"] == "B",
+            payload[:200],
+        )
 
         quoted = "$filter=" + urllib.parse.quote("name eq 'O''Brien'")
         status, _, payload = request(port, "/odata/events?" + quoted, headers=alice)
-        check("parameterized literal with quote", status == 200 and len(json.loads(payload)["value"]) == 1,
-              payload[:200])
+        check(
+            "parameterized literal with quote", status == 200 and len(json.loads(payload)["value"]) == 1, payload[:200]
+        )
 
         status, _, payload = request(port, "/odata/events", headers={"Authorization": basic("carol", "pw-c")})
         check("credential without grant is 403", status == 403, str(status) + " " + payload[:120])
@@ -162,10 +183,14 @@ def test_auth_rls_count_streaming(port):
         second = conn.getresponse()
         second_body = second.read()
         conn.close()
-        check("keep-alive serves two requests", first.status == 200 and second.status == 200 and
-              first.headers.get("Connection") == "keep-alive", f"{first.status}/{second.status}")
-        check("metadata excludes unauthorized tenant filter", b"<EntityType" in first_body or
-              b"edmx:Edmx" in first_body)
+        check(
+            "keep-alive serves two requests",
+            first.status == 200 and second.status == 200 and first.headers.get("Connection") == "keep-alive",
+            f"{first.status}/{second.status}",
+        )
+        check(
+            "metadata excludes unauthorized tenant filter", b"<EntityType" in first_body or b"edmx:Edmx" in first_body
+        )
         check("keep-alive health body", b'"ok"' in second_body)
     finally:
         stop(proc)
@@ -173,11 +198,15 @@ def test_auth_rls_count_streaming(port):
 
 def test_api_key(port):
     secret = "key-123"
-    proc = start([f"LOAD '{EXT}'",
-                  "CREATE TABLE t (id BIGINT)",
-                  "INSERT INTO t VALUES (1)",
-                  "CALL odata_expose('t')",
-                  f"CALL odata_serve('http://127.0.0.1:{port}', token := '{secret}', auth := 'api_key')"])
+    proc = start(
+        [
+            f"LOAD '{EXT}'",
+            "CREATE TABLE t (id BIGINT)",
+            "INSERT INTO t VALUES (1)",
+            "CALL odata_expose('t')",
+            f"CALL odata_serve('http://127.0.0.1:{port}', token := '{secret}', auth := 'api_key')",
+        ]
+    )
     try:
         check("api key server started", wait(port, {"X-API-Key": secret}))
         status, _, body = request(port, "/odata/t", headers={"X-API-Key": secret})
@@ -193,14 +222,19 @@ def test_api_key(port):
 def test_jwt(port):
     secret = "jwt-secret-123"
     token = jwt(secret, {"sub": "alice", "tenant": "A", "exp": 9999999999})
-    proc = start([f"LOAD '{EXT}'"] + policy_sql() + [
-        f"CALL odata_serve('http://127.0.0.1:{port}', token := '', auth := 'jwt', jwt_secret := '{secret}')"
-    ])
+    proc = start(
+        [f"LOAD '{EXT}'"]
+        + policy_sql()
+        + [f"CALL odata_serve('http://127.0.0.1:{port}', token := '', auth := 'jwt', jwt_secret := '{secret}')"]
+    )
     try:
         check("jwt server started", wait(port, {"Authorization": "Bearer " + token}))
         status, _, body = request(port, "/odata/events?$count=true", headers={"Authorization": "Bearer " + token})
-        check("valid HS256 JWT accepted", status == 200 and json.loads(body).get("@odata.count") == 2,
-              str(status) + " " + body[:160])
+        check(
+            "valid HS256 JWT accepted",
+            status == 200 and json.loads(body).get("@odata.count") == 2,
+            str(status) + " " + body[:160],
+        )
         status, _, _ = request(port, "/odata/events", headers={"Authorization": "Bearer " + token[:-2] + "xx"})
         check("tampered JWT rejected", status == 401, str(status))
         expired = jwt(secret, {"sub": "alice", "exp": 1})
@@ -211,30 +245,44 @@ def test_jwt(port):
 
 
 def test_database_and_buffered(port):
-    proc = start([f"LOAD '{EXT}'",
-                  "ATTACH ':memory:' AS db2",
-                  "CREATE TABLE db2.main.remote_table(id BIGINT, label VARCHAR)",
-                  "INSERT INTO db2.main.remote_table VALUES (1,'remote')",
-                  "CALL odata_expose('db2.main.remote_table')",
-                  "SET odata_streaming = false",
-                  f"CALL odata_serve('http://127.0.0.1:{port}', token := '', database := 'db2')"])
+    proc = start(
+        [
+            f"LOAD '{EXT}'",
+            "ATTACH ':memory:' AS db2",
+            "CREATE TABLE db2.main.remote_table(id BIGINT, label VARCHAR)",
+            "INSERT INTO db2.main.remote_table VALUES (1,'remote')",
+            "CALL odata_expose('db2.main.remote_table')",
+            "SET odata_streaming = false",
+            f"CALL odata_serve('http://127.0.0.1:{port}', token := '', database := 'db2')",
+        ]
+    )
     try:
         check("database-scoped server started", wait(port))
         status, headers, body = request(port, "/odata/db2_main_remote_table")
-        check("database := db2 serves attached catalog", status == 200 and "remote" in body,
-              str(status) + " " + body[:160])
-        check("buffered mode has no chunked header", headers.get("Transfer-Encoding", "") == "" and
-              headers.get("Content-Length") is not None, str(headers))
+        check(
+            "database := db2 serves attached catalog",
+            status == 200 and "remote" in body,
+            str(status) + " " + body[:160],
+        )
+        check(
+            "buffered mode has no chunked header",
+            headers.get("Transfer-Encoding", "") == "" and headers.get("Content-Length") is not None,
+            str(headers),
+        )
     finally:
         stop(proc)
 
 
 def test_proxy(port):
-    proc = start([f"LOAD '{EXT}'",
-                  "CREATE TABLE t (id BIGINT)",
-                  "INSERT INTO t VALUES (1)",
-                  "CALL odata_expose('t')",
-                  f"CALL odata_proxy('quack://127.0.0.1:19999', '/odata', 'http://127.0.0.1:{port}', token := '')"])
+    proc = start(
+        [
+            f"LOAD '{EXT}'",
+            "CREATE TABLE t (id BIGINT)",
+            "INSERT INTO t VALUES (1)",
+            "CALL odata_expose('t')",
+            f"CALL odata_proxy('quack://127.0.0.1:19999', '/odata', 'http://127.0.0.1:{port}', token := '')",
+        ]
+    )
     try:
         deadline = time.monotonic() + 10
         status = 0

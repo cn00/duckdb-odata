@@ -17,8 +17,7 @@ import urllib.request
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DUCKDB = sys.argv[1] if len(sys.argv) > 1 else os.path.join(REPO, "build/release/duckdb")
-EXT = sys.argv[2] if len(sys.argv) > 2 else os.path.join(
-    REPO, "build/release/extension/odata/odata.duckdb_extension")
+EXT = sys.argv[2] if len(sys.argv) > 2 else os.path.join(REPO, "build/release/extension/odata/odata.duckdb_extension")
 ROWS = int(sys.argv[3]) if len(sys.argv) > 3 else 200000
 PORT = 18110
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -39,8 +38,14 @@ def main():
         "CALL odata_expose('big')",
         f"CALL odata_serve('http://127.0.0.1:{PORT}', token := '')",
     ]
-    proc = subprocess.Popen([DUCKDB, "-unsigned"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, bufsize=1)
+    proc = subprocess.Popen(
+        [DUCKDB, "-unsigned"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
     try:
         for statement in statements:
             proc.stdin.write(statement + ";\n")
@@ -72,10 +77,12 @@ def main():
         elapsed = time.monotonic() - started
         running[0] = False
         sampler.join(timeout=2)
-        print(f"rows={ROWS} bytes={len(body)} elapsed={elapsed:.3f}s "
-              f"throughput={len(body) / max(elapsed, 0.001) / 1048576:.1f} MiB/s "
-              f"rss_baseline={baseline} KiB rss_peak={peak[0]} KiB "
-              f"rss_delta={peak[0] - baseline} KiB chunked={chunked}")
+        print(
+            f"rows={ROWS} bytes={len(body)} elapsed={elapsed:.3f}s "
+            f"throughput={len(body) / max(elapsed, 0.001) / 1048576:.1f} MiB/s "
+            f"rss_baseline={baseline} KiB rss_peak={peak[0]} KiB "
+            f"rss_delta={peak[0] - baseline} KiB chunked={chunked}"
+        )
     finally:
         try:
             proc.stdin.write("CALL odata_stop();\n")
