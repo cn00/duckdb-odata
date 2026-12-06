@@ -271,7 +271,46 @@ std::vector<OrderByTerm> ParseOrderBy(const std::string &orderby) {
 	return result;
 }
 
-std::vector<ExpandItem> ParseExpand(const std::string &expand, int64_t max_depth) {
+void ValidateExpandName(const std::string &name) {
+	if (name.empty() || name.find(' ') != std::string::npos || name.find('\'') != std::string::npos ||
+	    name.find('(') != std::string::npos || name.find(')') != std::string::npos) {
+		throw ODataParseException("invalid navigation property name '" + name + "'");
+	}
+}
+
+ExpandItem *FindExpandItem(std::vector<ExpandItem> &items, const std::string &name) {
+	for (auto &item : items) {
+		if (ToLower(item.name) == ToLower(name)) {
+			return &item;
+		}
+	}
+	return nullptr;
+}
+
+void MergeExpandItem(ExpandItem &target, const ExpandItem &other) {
+	for (auto &field : other.select) {
+		bool present = false;
+		for (auto &existing : target.select) {
+			if (ToLower(existing) == ToLower(field)) {
+				present = true;
+				break;
+			}
+		}
+		if (!present) {
+			target.select.push_back(field);
+		}
+	}
+	for (auto &nested : other.expand) {
+		auto existing = FindExpandItem(target.expand, nested.name);
+		if (existing) {
+			MergeExpandItem(*existing, nested);
+		} else {
+			target.expand.push_back(nested);
+		}
+	}
+}
+
+std::vector<ExpandItem> ParseExpandList(const std::string &expand, int64_t max_depth, int64_t base_depth) {
 	std::vector<ExpandItem> result;
 	if (expand.empty()) {
 		return result;
@@ -279,73 +318,91 @@ std::vector<ExpandItem> ParseExpand(const std::string &expand, int64_t max_depth
 	if (max_depth < 1) {
 		throw ODataParseException("$expand is disabled by odata_max_expand_depth");
 	}
-	std::vector<std::string> parts;
-	size_t start = 0;
-	int depth = 0;
-	bool quoted = false;
-	for (size_t i = 0; i <= expand.size(); i++) {
-		if (i < expand.size()) {
-			char c = expand[i];
-			if (c == '\'') {
-				quoted = !quoted;
-			} else if (!quoted && c == '(') {
-				depth++;
-			} else if (!quoted && c == ')') {
-				depth--;
-			} else if (!quoted && c == ',' && depth == 0) {
-				parts.push_back(expand.substr(start, i - start));
-				start = i + 1;
-			}
-			continue;
-		}
-		parts.push_back(expand.substr(start));
-	}
-	for (auto &part : parts) {
+	for (auto &part : SplitTopLevel(expand, ',')) {
 		auto text = Trim(part);
 		if (text.empty()) {
 			throw ODataParseException("empty item in $expand");
 		}
-		// Only one level of navigation is supported in v0.3.
-		size_t path_segments = 1;
-		for (char c : text) {
-			if (c == '/') {
-				path_segments++;
-			}
-		}
-		if (static_cast<int64_t>(path_segments) > max_depth || path_segments > 1) {
-			throw ODataParseException("nested $expand exceeds odata_max_expand_depth (only one level is supported)");
-		}
-		ExpandItem item;
 		auto open = text.find('(');
-		if (open == std::string::npos) {
-			item.name = Trim(text);
-		} else {
-			if (text.empty() || text.back() != ')') {
+		auto name_text = Trim(open == std::string::npos ? text : text.substr(0, open));
+		std::string inner;
+		if (open != std::string::npos) {
+			if (text.back() != ')') {
 				throw ODataParseException("unterminated $expand options for '" + text + "'");
 			}
-			item.name = Trim(text.substr(0, open));
-			auto inner = text.substr(open + 1, text.size() - open - 2);
-			for (auto &option : ParseSelect(inner)) {
-				auto lower = ToLower(option);
-				if (lower.rfind("$select=", 0) == 0) {
-					for (auto &field : ParseSelect(option.substr(8))) {
-						item.select.push_back(field);
-					}
-				} else if (lower.rfind("select=", 0) == 0) {
-					for (auto &field : ParseSelect(option.substr(7))) {
-						item.select.push_back(field);
-					}
-				} else {
-					throw ODataParseException("unsupported $expand option '" + option + "'");
-				}
+			inner = text.substr(open + 1, text.size() - open - 2);
+		}
+		auto segments = SplitTopLevel(name_text, '/');
+		if (segments.empty()) {
+			throw ODataParseException("empty navigation path in $expand");
+		}
+		for (auto &segment : segments) {
+			ValidateExpandName(Trim(segment));
+		}
+		auto cursor_depth = base_depth + static_cast<int64_t>(segments.size());
+		if (cursor_depth > max_depth) {
+			throw ODataParseException("nested $expand exceeds odata_max_expand_depth (depth " +
+			                          std::to_string(cursor_depth) + " > " + std::to_string(max_depth) + ")");
+		}
+		ExpandItem root;
+		ExpandItem *cursor = &root;
+		for (size_t i = 0; i < segments.size(); i++) {
+			cursor->name = Trim(segments[i]);
+			if (i + 1 < segments.size()) {
+				cursor->expand.push_back(ExpandItem {});
+				cursor = &cursor->expand.back();
 			}
 		}
-		if (item.name.empty() || item.name.find(' ') != std::string::npos || item.name.find('/') != std::string::npos) {
-			throw ODataParseException("invalid navigation property name '" + item.name + "'");
+		for (auto &option : SplitTopLevel(inner, ',')) {
+			auto option_text = Trim(option);
+			if (option_text.empty()) {
+				continue;
+			}
+			auto lower = ToLower(option_text);
+			if (lower.rfind("$select=", 0) == 0 || lower.rfind("select=", 0) == 0) {
+				auto value = option_text.substr(option_text.find('=') + 1);
+				for (auto &field : ParseSelect(value)) {
+					auto path = SplitTopLevel(field, '/');
+					if (cursor_depth + static_cast<int64_t>(path.size()) - 1 > max_depth) {
+						throw ODataParseException("nested $expand exceeds odata_max_expand_depth");
+					}
+					auto target = cursor;
+					for (size_t i = 0; i + 1 < path.size(); i++) {
+						auto name = Trim(path[i]);
+						ValidateExpandName(name);
+						if (!FindExpandItem(target->expand, name)) {
+							target->expand.push_back(ExpandItem {name, {}, {}});
+						}
+						target = FindExpandItem(target->expand, name);
+					}
+					target->select.push_back(Trim(path.back()));
+				}
+			} else if (lower.rfind("$expand=", 0) == 0 || lower.rfind("expand=", 0) == 0) {
+				auto value = option_text.substr(option_text.find('=') + 1);
+				for (auto &nested : ParseExpandList(value, max_depth, cursor_depth)) {
+					auto existing = FindExpandItem(cursor->expand, nested.name);
+					if (existing) {
+						MergeExpandItem(*existing, nested);
+					} else {
+						cursor->expand.push_back(nested);
+					}
+				}
+			} else {
+				throw ODataParseException("unsupported $expand option '" + option_text + "'");
+			}
 		}
-		result.push_back(std::move(item));
+		auto existing = FindExpandItem(result, root.name);
+		if (existing) {
+			MergeExpandItem(*existing, root);
+		} else {
+			result.push_back(std::move(root));
+		}
 	}
 	return result;
+}
+
+std::vector<ExpandItem> ParseExpand(const std::string &expand, int64_t max_depth) {
+	return ParseExpandList(expand, max_depth, 0);
 }
 
 int64_t ParseNonNegativeInt(const std::string &name, const std::string &value) {

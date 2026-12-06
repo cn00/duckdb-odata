@@ -18,7 +18,7 @@ What a client can rely on in the current version, and what is staged.
 | `GET /odata/{entity}` (collection) | ✅ |
 | `GET /odata/{entity}({key})` single entity | ✅ single and composite keys |
 | Compound keys | ✅ `(1,'A')` or `(id=1,tenant='A')` |
-| Navigation properties / `$expand` | ✅ one level, registered via `odata_navigation` |
+| Navigation properties / `$expand` | ✅ recursive, registered via `odata_navigation` |
 | CRUD (POST/PATCH/DELETE) | ✅ opt-in with `read_only := false`; see [writes.md](writes.md) |
 
 ## Query options
@@ -32,7 +32,7 @@ What a client can rely on in the current version, and what is staged.
 | `$skip=n` | ✅ | |
 | `$count=true` | ✅ | window `COUNT(*) OVER ()` in the data query (one snapshot) |
 | `$format=json` | ✅ tolerated | others rejected with 400 |
-| `$expand=nav` | ✅ | one level; nested `$select=nav/child` supported |
+| `$expand=nav` | ✅ | recursive via `nav($expand=child)` or `nav/child`; nested `$select` supported |
 | `$skiptoken` | ✅ | opaque cursor from `@odata.nextLink` (ASC/DESC, key tie-breaker) |
 | `$search`, `$apply`, `$skiptoken` with mixed directions | ❌ 400 | staged / invalid |
 | `@odata.nextLink` pagination | ✅ | `odata_page_size` server-driven paging with `$skiptoken` |
@@ -121,8 +121,8 @@ DuckDB → EDM mapping (see `src/metadata/edm_model.*`):
   on the remote side's timeout.
 - `odata_max_response_bytes` returns 413 for buffered responses; for streamed
   responses an over-limit document truncates the connection (status already sent).
-- `$expand` supports one navigation level (`odata_max_expand_depth`, default 1);
-  nested `a/b` paths and `$search`/`$apply` are rejected with 400.
+- `$expand` is recursive but bounded by `odata_max_expand_depth` (default 1);
+  deeper paths are rejected with 400. `$search`/`$apply` remain unsupported.
 - `@odata.count` counts parent entities, not nested collection elements.
 - Complex properties can be selected/expanded but cannot be used in `$filter`
   or `$orderby` (400). `$skiptoken` requires a uniform ASC or DESC ordering;

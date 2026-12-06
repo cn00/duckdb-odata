@@ -24,13 +24,11 @@ class Value;
 namespace duckdb_odata {
 
 // v0.3: description of one expanded navigation property in the result.
-// For MANY_TO_ONE the child columns are named `column_prefix + child name`;
-// for ONE_TO_MANY the whole child collection is in the single `column`.
+// The compiler encodes the whole (possibly nested) value in one column.
 struct JsonExpand {
 	std::string name;
 	bool collection = false;
-	std::string column;               // collection column, or single-value prefix
-	std::vector<std::string> columns; // child property names (single-value case)
+	std::string column;
 };
 
 // Serialize a DuckDB value to a JSON fragment (e.g. "123", "\"abc\"").

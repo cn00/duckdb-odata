@@ -77,10 +77,12 @@ struct OrderByTerm {
 };
 
 // v0.3 $expand item. `select` holds child properties requested through
-// `$select=nav/child`; empty means all child properties.
+// `$select=nav/child`; empty means all child properties. `expand` contains
+// nested navigation items (recursive $expand).
 struct ExpandItem {
 	std::string name;
 	std::vector<std::string> select;
+	std::vector<ExpandItem> expand;
 };
 
 // The normalized OData query (design doc section 10).

@@ -220,6 +220,43 @@ bool IsSystemOption(const std::string &name) {
 	       name == "$count" || name == "$format" || name == "$skiptoken" || name == "$expand";
 }
 
+// `$select=nav/child/grandchild` implicitly expands the navigation chain and
+// selects `grandchild` on the deepest entity.
+void ApplyNestedSelect(std::vector<ExpandItem> &expands, const std::vector<std::string> &path, int64_t max_depth) {
+	if (path.size() < 2) {
+		throw ODataParseException("nested $select needs a navigation path");
+	}
+	if (static_cast<int64_t>(path.size()) - 1 > max_depth) {
+		throw ODataParseException("nested $select exceeds odata_max_expand_depth");
+	}
+	std::vector<ExpandItem> *level = &expands;
+	ExpandItem *parent = nullptr;
+	for (size_t i = 0; i + 1 < path.size(); i++) {
+		auto name = Trim(path[i]);
+		if (name.empty()) {
+			throw ODataParseException("empty navigation name in nested $select");
+		}
+		ExpandItem *found = nullptr;
+		for (auto &item : *level) {
+			if (ToLower(item.name) == ToLower(name)) {
+				found = &item;
+				break;
+			}
+		}
+		if (!found) {
+			level->push_back(ExpandItem {name, {}, {}});
+			found = &level->back();
+		}
+		parent = found;
+		level = &found->expand;
+	}
+	auto field = Trim(path.back());
+	if (field.empty()) {
+		throw ODataParseException("empty property in nested $select");
+	}
+	parent->select.push_back(field);
+}
+
 bool FilterWithinDepth(const std::string &filter, int64_t max_depth) {
 	if (max_depth < 0) {
 		return true;
@@ -674,28 +711,12 @@ HttpResponse HandleODataRequest(ODataServerState &state, const HttpRequest &requ
 		for (auto &kv : request.query) {
 			if (kv.first == "$select") {
 				for (auto &item : ParseSelect(kv.second)) {
-					auto slash = item.find('/');
-					if (slash == std::string::npos) {
-						query.select.push_back(item);
-						continue;
+					auto path = SplitTopLevel(item, '/');
+					if (path.size() == 1) {
+						query.select.push_back(Trim(item));
+					} else {
+						ApplyNestedSelect(query.expand, path, cfg.max_expand_depth);
 					}
-					auto nav_name = Trim(item.substr(0, slash));
-					auto child = Trim(item.substr(slash + 1));
-					if (child.empty() || child.find('/') != std::string::npos) {
-						throw ODataParseException("nested $select exceeds odata_max_expand_depth");
-					}
-					ExpandItem *target = nullptr;
-					for (auto &existing : query.expand) {
-						if (ToLower(existing.name) == ToLower(nav_name)) {
-							target = &existing;
-							break;
-						}
-					}
-					if (!target) {
-						query.expand.push_back(ExpandItem {nav_name, {}});
-						target = &query.expand.back();
-					}
-					target->select.push_back(child);
 				}
 			} else if (kv.first == "$filter") {
 				filter_text = kv.second;

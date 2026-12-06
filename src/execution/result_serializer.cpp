@@ -1,5 +1,6 @@
 #include "execution/result_serializer.hpp"
 
+#include "common/duckdb_compat.hpp"
 #include "common/string_util.hpp"
 
 #include "duckdb.hpp"
@@ -104,46 +105,24 @@ bool IsExpandColumn(const std::string &column, const std::vector<JsonExpand> &ex
 		if (ToLower(column) == ToLower(expand.column)) {
 			return true;
 		}
-		if (!expand.collection && column.size() > expand.column.size() &&
-		    ToLower(column.substr(0, expand.column.size())) == ToLower(expand.column)) {
-			return true;
-		}
 	}
 	return false;
 }
 
 // Append `"nav":{...}` / `"nav":[...]` members for the expanded properties of
-// one row. All values come from the same DataChunk row: no extra query and no
-// per-entity buffering is needed.
+// one row. The SQL compiler has already encoded the whole nested value (STRUCT
+// and LIST values, including deeper expansions) into a single column.
 void AppendExpandMembers(std::string &out, duckdb::DataChunk &chunk, duckdb::QueryResult &result, duckdb::idx_t row,
                          const std::vector<JsonExpand> &expands) {
 	for (auto &expand : expands) {
 		out += ",\"" + JsonEscape(expand.name) + "\":";
-		if (expand.collection) {
-			auto index = FindColumnIndex(result, expand.column);
-			if (index >= chunk.ColumnCount()) {
-				out += "[]";
-				continue;
-			}
-			auto value = chunk.GetValue(index, row);
-			out += value.IsNull() ? "[]" : ValueToJson(value);
+		auto index = FindColumnIndex(result, expand.column);
+		if (index >= chunk.ColumnCount()) {
+			out += expand.collection ? "[]" : "null";
 			continue;
 		}
-		out += "{";
-		bool first = true;
-		for (auto &child : expand.columns) {
-			auto column = expand.column + child;
-			auto index = FindColumnIndex(result, column);
-			if (index >= chunk.ColumnCount()) {
-				continue;
-			}
-			if (!first) {
-				out += ",";
-			}
-			first = false;
-			out += "\"" + JsonEscape(child) + "\":" + ValueToJson(chunk.GetValue(index, row));
-		}
-		out += "}";
+		auto value = chunk.GetValue(index, row);
+		out += value.IsNull() && expand.collection ? "[]" : ValueToJson(value);
 	}
 }
 
@@ -186,7 +165,9 @@ std::string ValueToJson(const Value &value) {
 	case duckdb::LogicalTypeId::TIMESTAMP_MS:
 	case duckdb::LogicalTypeId::TIMESTAMP_NS:
 	case duckdb::LogicalTypeId::TIMESTAMP_TZ:
+#ifdef ODATA_DUCKDB_NEW_TYPES
 	case duckdb::LogicalTypeId::TIMESTAMP_TZ_NS:
+#endif
 		return "\"" + JsonEscape(Iso8601DateTime(value.ToString())) + "\"";
 	case duckdb::LogicalTypeId::VARCHAR:
 	case duckdb::LogicalTypeId::UUID:
@@ -208,17 +189,14 @@ std::string ValueToJson(const Value &value) {
 		}
 		return out + "]";
 	}
-	case duckdb::LogicalTypeId::STRUCT:
-	case duckdb::LogicalTypeId::TUPLE: {
+	case duckdb::LogicalTypeId::STRUCT: {
 		auto &children = duckdb::StructValue::GetChildren(value);
 		std::string out = "{";
 		for (size_t i = 0; i < children.size(); i++) {
 			if (i > 0) {
 				out += ",";
 			}
-			auto &name = duckdb::StructType::IsUnnamed(value.type())
-			                 ? duckdb::TupleType::GetChildName(i)
-			                 : static_cast<const std::string &>(duckdb::StructType::GetChildName(value.type(), i));
+			const auto &name = static_cast<const std::string &>(duckdb::StructType::GetChildName(value.type(), i));
 			out += "\"" + JsonEscape(name) + "\":" + ValueToJson(children[i]);
 		}
 		return out + "}";

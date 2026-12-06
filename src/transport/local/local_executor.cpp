@@ -3,6 +3,7 @@
 #include "duckdb.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/main/query_result.hpp"
 
 #include <chrono>
@@ -18,12 +19,11 @@ std::unique_ptr<duckdb::QueryResult> LocalDuckDBExecutor::Execute(duckdb::Connec
 		return con.Query(query.sql);
 	}
 	// Prepared statement: literal values are bound, never string-concatenated.
+	// Prepare/Execute is available in both the checked-out DuckDB and v1.5.6;
+	// Connection::Submit only exists in newer versions.
 	duckdb::vector<duckdb::Value> values(query.parameters.begin(), query.parameters.end());
-	auto result = con.Submit(query.sql, values);
-	if (result && !result->HasError()) {
-		result->Materialize();
-	}
-	return result;
+	auto prepared = con.Prepare(query.sql);
+	return prepared->Execute(values);
 }
 
 std::unique_ptr<duckdb::QueryResult> LocalDuckDBExecutor::Execute(duckdb::Connection &con, const CompiledQuery &query,

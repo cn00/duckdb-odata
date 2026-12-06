@@ -64,20 +64,31 @@ struct PlannedExpand {
 	const EdmNavigationProperty *nav = nullptr;
 	const EdmEntity *target = nullptr;
 	std::vector<const EdmProperty *> children;
+	std::vector<PlannedExpand> nested;
 	std::string alias;
-	std::string column; // collection column, or single-value prefix
+	std::string column; // single result column carrying the nested JSON value
 	bool collection = false;
 };
 
-std::vector<PlannedExpand> PlanExpands(const ODataQuery &query, const EdmEntity &entity, const EdmModel *model) {
+std::string SafeAliasPart(const std::string &name) {
+	std::string result;
+	for (char c : name) {
+		bool valid = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+		result += valid ? c : '_';
+	}
+	return result;
+}
+
+std::vector<PlannedExpand> PlanExpands(const std::vector<ExpandItem> &items, const EdmEntity &entity,
+                                       const EdmModel *model, const std::string &parent_path) {
 	std::vector<PlannedExpand> planned;
-	if (query.expand.empty()) {
+	if (items.empty()) {
 		return planned;
 	}
 	if (!model) {
 		throw ODataParseException("$expand requires the exposed entity model");
 	}
-	for (auto &item : query.expand) {
+	for (auto &item : items) {
 		const EdmNavigationProperty *nav = nullptr;
 		for (auto &candidate : entity.navigations) {
 			if (ToLower(candidate.name) == ToLower(item.name)) {
@@ -102,12 +113,6 @@ std::vector<PlannedExpand> PlanExpands(const ODataQuery &query, const EdmEntity 
 		if (nav->from_columns.empty() || nav->from_columns.size() != nav->to_columns.size()) {
 			throw ODataParseException("navigation '" + nav->name + "' needs matching from/to column lists");
 		}
-		PlannedExpand plan;
-		plan.nav = nav;
-		plan.target = target;
-		plan.collection = nav->cardinality == NavigationCardinality::ONE_TO_MANY;
-		plan.alias = "__odata_nav_" + nav->name;
-		plan.column = plan.alias;
 		for (auto &from : nav->from_columns) {
 			if (!FindProperty(entity, from)) {
 				throw ODataParseException("navigation '" + nav->name + "' references unknown column '" + from + "'");
@@ -119,6 +124,13 @@ std::vector<PlannedExpand> PlanExpands(const ODataQuery &query, const EdmEntity 
 				                          "'");
 			}
 		}
+		PlannedExpand plan;
+		plan.nav = nav;
+		plan.target = target;
+		plan.collection = nav->cardinality == NavigationCardinality::ONE_TO_MANY;
+		auto path = parent_path.empty() ? SafeAliasPart(nav->name) : parent_path + "_" + SafeAliasPart(nav->name);
+		plan.alias = "__odata_nav_" + path;
+		plan.column = plan.alias;
 		if (item.select.empty()) {
 			for (auto &prop : target->properties) {
 				plan.children.push_back(&prop);
@@ -133,6 +145,10 @@ std::vector<PlannedExpand> PlanExpands(const ODataQuery &query, const EdmEntity 
 				plan.children.push_back(prop);
 			}
 		}
+		plan.nested = PlanExpands(item.expand, *target, model, path);
+		if (plan.children.empty() && plan.nested.empty()) {
+			throw ODataParseException("navigation '" + nav->name + "' needs at least one selected property");
+		}
 		for (auto &previous : planned) {
 			if (ToLower(previous.nav->name) == ToLower(nav->name)) {
 				throw ODataParseException("navigation property '" + nav->name + "' is expanded more than once");
@@ -143,67 +159,49 @@ std::vector<PlannedExpand> PlanExpands(const ODataQuery &query, const EdmEntity 
 	return planned;
 }
 
-std::string ExpandJoinSql(const PlannedExpand &plan, const std::string &qualifier) {
-	std::string alias = QuoteIdentifier(plan.alias);
-	std::string inner = QuoteIdentifier(plan.alias + "_t");
-	std::string target = QuotedTable(*plan.target);
+// Build a correlated subquery producing one STRUCT (many-to-one) or
+// LIST<STRUCT> (one-to-many) value. Nested expand items become fields whose
+// values are themselves correlated subqueries, so arbitrary depth is encoded
+// in a single streamed DuckDB value per result row.
+std::string ExpandExpressionSql(const PlannedExpand &plan, const std::string &parent_alias,
+                                const std::string &self_alias) {
+	auto parent = QuoteIdentifier(parent_alias);
+	auto self = QuoteIdentifier(self_alias);
 	std::string condition;
 	for (size_t i = 0; i < plan.nav->to_columns.size(); i++) {
 		if (i > 0) {
 			condition += " AND ";
 		}
-		auto target_column = plan.collection ? "k" + std::to_string(i) : plan.nav->to_columns[i];
-		condition += qualifier + QuoteIdentifier(plan.nav->from_columns[i]) + " = " + alias + "." +
-		             QuoteIdentifier(target_column);
+		condition += parent + "." + QuoteIdentifier(plan.nav->from_columns[i]) + " = " + self + "." +
+		             QuoteIdentifier(plan.nav->to_columns[i]);
 	}
-	if (!plan.collection) {
-		return " LEFT JOIN " + target + " AS " + alias + " ON " + condition;
-	}
-
-	// One-to-many: aggregate children into one LIST<STRUCT> per parent so a
-	// page never duplicates its parent rows and the JSON array is built from
-	// a single (streamed) DuckDB value.
-	std::string select = "SELECT ";
-	std::string group_by;
-	for (size_t i = 0; i < plan.nav->to_columns.size(); i++) {
-		if (i > 0) {
-			select += ", ";
-			group_by += ", ";
+	std::string fields;
+	for (auto *child : plan.children) {
+		if (!fields.empty()) {
+			fields += ", ";
 		}
-		select +=
-		    inner + "." + QuoteIdentifier(plan.nav->to_columns[i]) + " AS " + QuoteIdentifier("k" + std::to_string(i));
-		group_by += inner + "." + QuoteIdentifier(plan.nav->to_columns[i]);
+		fields += QuoteStringLiteral(child->name) + ": " + self + "." + QuoteIdentifier(child->name);
 	}
-	select += ", list({";
-	for (size_t i = 0; i < plan.children.size(); i++) {
-		if (i > 0) {
-			select += ", ";
+	for (auto &nested : plan.nested) {
+		if (!fields.empty()) {
+			fields += ", ";
 		}
-		select +=
-		    QuoteStringLiteral(plan.children[i]->name) + ": " + inner + "." + QuoteIdentifier(plan.children[i]->name);
+		fields +=
+		    QuoteStringLiteral(nested.nav->name) + ": " + ExpandExpressionSql(nested, self_alias, nested.alias + "_t");
 	}
-	select += "}) AS " + QuoteIdentifier("v");
-	return " LEFT JOIN (SELECT * FROM (" + select + " FROM " + target + " AS " + inner + " GROUP BY " + group_by +
-	       ")) AS " + alias + " ON " + condition;
+	std::string payload = "{" + fields + "}";
+	std::string from = QuotedTable(*plan.target) + " AS " + self;
+	if (plan.collection) {
+		return "(SELECT list(" + payload + ") FROM " + from + " WHERE " + condition + ")";
+	}
+	return "(SELECT " + payload + " FROM " + from + " WHERE " + condition + " LIMIT 1)";
 }
 
 std::string ExpandSelectSql(const PlannedExpand &plan, JsonExpand &out) {
 	out.name = plan.nav->name;
 	out.collection = plan.collection;
 	out.column = plan.column;
-	std::string sql;
-	std::string alias = QuoteIdentifier(plan.alias);
-	if (plan.collection) {
-		return alias + ".v AS " + QuoteIdentifier(plan.column);
-	}
-	for (auto *child : plan.children) {
-		out.columns.push_back(child->name);
-		if (!sql.empty()) {
-			sql += ", ";
-		}
-		sql += alias + "." + QuoteIdentifier(child->name) + " AS " + QuoteIdentifier(plan.column + child->name);
-	}
-	return sql;
+	return ExpandExpressionSql(plan, "__odata_src", plan.alias + "_t") + " AS " + QuoteIdentifier(plan.column);
 }
 
 // Combine the user filter, authorization predicate and skiptoken range.
@@ -367,7 +365,7 @@ std::string SqlCompiler::CompileFilterText(const ODataQuery &query, const EdmEnt
 CompiledQuery SqlCompiler::CompileCollection(const ODataQuery &query, const EdmEntity &entity, int64_t max_top,
                                              const std::string &row_filter, const EdmModel *model) const {
 	CompiledQuery result;
-	auto planned = PlanExpands(query, entity, model);
+	auto planned = PlanExpands(query.expand, entity, model, "");
 	std::vector<std::string> expand_selects;
 	for (auto &plan : planned) {
 		JsonExpand out;
@@ -413,9 +411,6 @@ CompiledQuery SqlCompiler::CompileCollection(const ODataQuery &query, const EdmE
 	std::string sql = "SELECT " + select_list + " FROM " + QuotedTable(entity);
 	if (!planned.empty()) {
 		sql += " AS " + QuoteIdentifier("__odata_src");
-		for (auto &plan : planned) {
-			sql += ExpandJoinSql(plan, qualifier);
-		}
 	}
 
 	std::string cursor_predicate =
@@ -497,7 +492,7 @@ CompiledQuery SqlCompiler::CompileByKey(const ODataQuery &query, const EdmEntity
                                         const std::vector<std::string> &key_values, const std::string &row_filter,
                                         const EdmModel *model) const {
 	CompiledQuery result;
-	auto planned = PlanExpands(query, entity, model);
+	auto planned = PlanExpands(query.expand, entity, model, "");
 	std::vector<std::string> expand_selects;
 	for (auto &plan : planned) {
 		JsonExpand out;
@@ -522,9 +517,6 @@ CompiledQuery SqlCompiler::CompileByKey(const ODataQuery &query, const EdmEntity
 	std::string sql = "SELECT " + select_list + " FROM " + QuotedTable(entity);
 	if (!planned.empty()) {
 		sql += " AS " + QuoteIdentifier("__odata_src");
-		for (auto &plan : planned) {
-			sql += ExpandJoinSql(plan, qualifier);
-		}
 	}
 
 	std::vector<const EdmProperty *> keys;

@@ -150,6 +150,87 @@ def test_navigation(port):
         stop(proc)
 
 
+def test_nested_navigation(port):
+    statements = [
+        "CREATE TABLE regions(id BIGINT PRIMARY KEY, name VARCHAR)",
+        "INSERT INTO regions VALUES (1,'EU'), (2,'US')",
+        "CREATE TABLE customers(id BIGINT PRIMARY KEY, name VARCHAR, region_id BIGINT)",
+        "INSERT INTO customers VALUES (1,'Alice',1), (2,'Bob',2)",
+        "CREATE TABLE orders(id BIGINT PRIMARY KEY, customer_id BIGINT, total DECIMAL(10,2))",
+        "INSERT INTO orders VALUES (10,1,12.50), (11,2,99.00)",
+        "CREATE TABLE items(id BIGINT PRIMARY KEY, order_id BIGINT, sku VARCHAR)",
+        "INSERT INTO items VALUES (100,10,'A'), (101,10,'B'), (102,11,'C')",
+        "CALL odata_expose('regions')",
+        "CALL odata_expose('customers')",
+        "CALL odata_expose('orders')",
+        "CALL odata_expose('items')",
+        "CALL odata_navigation('customers', 'region', 'regions', "
+        "source_columns := ['region_id'], target_columns := ['id'], cardinality := 'many-to-one')",
+        "CALL odata_navigation('orders', 'customer', 'customers', "
+        "source_columns := ['customer_id'], target_columns := ['id'], cardinality := 'many-to-one')",
+        "CALL odata_navigation('customers', 'orders', 'orders', "
+        "source_columns := ['id'], target_columns := ['customer_id'], cardinality := 'one-to-many')",
+        "CALL odata_navigation('orders', 'items', 'items', "
+        "source_columns := ['id'], target_columns := ['order_id'], cardinality := 'one-to-many')",
+        "SET odata_max_expand_depth = 2",
+    ]
+    proc = start(port, statements)
+    try:
+        status, doc = get(port, "/odata/orders?$expand=customer($expand=region)&$orderby=id")
+        rows = doc.get("value", []) if status == 200 else []
+        check(
+            "nested many-to-one expand",
+            status == 200
+            and rows[0]["customer"]["region"]["name"] == "EU"
+            and rows[1]["customer"]["region"]["name"] == "US",
+            str(doc)[:400],
+        )
+
+        status, doc = get(port, "/odata/orders?$expand=customer/region&$orderby=id")
+        rows = doc.get("value", []) if status == 200 else []
+        check(
+            "path-style nested expand",
+            status == 200 and rows[0]["customer"]["region"]["name"] == "EU",
+            str(doc)[:300],
+        )
+
+        status, doc = get(port, "/odata/customers?$expand=orders($expand=items)&$orderby=id")
+        rows = doc.get("value", []) if status == 200 else []
+        check(
+            "nested collection expand",
+            status == 200
+            and [item["sku"] for item in rows[0]["orders"][0]["items"]] == ["A", "B"]
+            and len(rows[1]["orders"][0]["items"]) == 1,
+            str(doc)[:500],
+        )
+
+        status, doc = get(
+            port,
+            "/odata/orders?$select=id,customer/name,customer/region/name&$expand=customer($expand=region)&$orderby=id",
+        )
+        rows = doc.get("value", []) if status == 200 else []
+        check(
+            "deep nested $select",
+            status == 200
+            and set(rows[0]) == {"id", "customer"}
+            and set(rows[0]["customer"]) == {"name", "region"}
+            and set(rows[0]["customer"]["region"]) == {"name"},
+            str(doc)[:400],
+        )
+
+        status, doc = get(port, "/odata/orders(10)?$expand=customer($expand=region)")
+        check(
+            "key lookup with nested expand",
+            status == 200 and doc.get("customer", {}).get("region", {}).get("name") == "EU",
+            str(doc)[:300],
+        )
+
+        status, body = get(port, "/odata/orders?$expand=customer($expand=region($expand=deep))")
+        check("depth limit still enforced", status == 400, str(body)[:200])
+    finally:
+        stop(proc)
+
+
 def test_rich_types(port):
     proc = start(
         port,
@@ -246,6 +327,7 @@ def test_skiptoken(port):
 
 def main():
     test_navigation(18120)
+    test_nested_navigation(18125)
     test_rich_types(18121)
     test_composite_keys(18122)
     test_skiptoken(18123)

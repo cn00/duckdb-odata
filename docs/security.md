@@ -126,7 +126,7 @@ predicate is validated against the exposed entity model and combined with
 | --- | --- | --- |
 | `odata_max_top` | 10000 | ✅ caps `$top` |
 | `odata_max_filter_depth` | 64 | parser uses recursion limits |
-| `odata_max_expand_depth` | 1 | v0.3: limits `$expand` to one navigation level |
+| `odata_max_expand_depth` | 1 | v0.3: maximum `$expand`/nested `$select` navigation depth |
 | `odata_max_response_bytes` | 100 MiB | ✅ response overage → 413 |
 | `odata_query_timeout_ms` | 0 | ✅ interrupts the query at deadline |
 | `odata_page_size` | 0 (off) | ✅ server-driven pages and `@odata.nextLink` |
